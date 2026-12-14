@@ -1464,6 +1464,44 @@ into them. An operator with erasure obligations must budget them deliberately.
   counts those older than the protection horizon: none younger, and none
   for a signal with no catalog HEAD.
 
+  What the pause covers (`ErasureRewritePass::deadline_clock_ns` in
+  `services/ravel-server/src/maintain.rs`):
+
+  - A hold overlaps a request when it holds a bucket that could have held
+    records at the acknowledgement and whose records overlap the request's
+    event-time window, or were rewritten for it. Whether the subject occurs in
+    the bucket is not known, since the rewrite never reads a held bucket. Such
+    a request is counted in
+    `ravel_maintain_erasure_requests_held_by_legal_hold` at any age. A request
+    that waits only for held buckets is not counted in
+    `ravel_maintain_erasure_requests_past_deadline`, even if it was already
+    late when the hold was set.
+  - The pause is per range. While a bucket that no hold covers still blocks
+    the request, the clock runs for that bucket, and the request can be in
+    both gauges. Waiting for a catalog HEAD newer than the bucket's rewrite
+    counts as blocking. It does not count once a fold has published after the
+    rewrite (the HEAD's `created_unix_ns` is above the rewrite record's): the
+    first sights are in memory, so a restart repeats the wait although the
+    bucket is done. The two stamps come from the folder's and the maintainer's
+    clocks. A folder clock that runs ahead can hide a stalled fold until the
+    hold clears, if its last fold ran less than that difference before the
+    rewrite.
+  - Once the hold clears, the time it covered the bucket stays out of the 72 h.
+    That time is read from the immutable records of the hold's set and clear
+    operations, so it survives a restart and needs no field on the request.
+    The age gauge,
+    `ravel_maintain_erasure_oldest_pending_request_age_seconds`, still runs
+    from the acknowledgement.
+  - What cannot be shown to be held counts in full: a held bucket whose
+    records cannot be read, and every request of a pass in which a shard's
+    listing or a bucket's check failed.
+
+  The deferral is wider than the pause. A hold on any bucket the pass lists
+  withholds `.done` from every pending request of that tenant and signal that
+  pass, the ones it does not overlap included. The buckets of those requests
+  are still rewritten, but they stay pending, their clock runs, and past 72 h
+  they count as late.
+
 - **+ replica residue, a level 1 or level 2 DR replica exists.** When the operator
   runs a cross-region cross-account replica (the DR posture of ADR-0077
   decision 1; see [guides/disaster-recovery.md](guides/disaster-recovery.md)),

@@ -3172,7 +3172,8 @@ pub fn erasure_seal_wait_bound_ns(config: &CompactorConfig, max_ingest_lag_ns: i
 
 /// `erasure_rewrite_deadline` (ADR-0064 §4): a request pending longer than this
 /// raises an alarm. It is a fixed default with no knob: the server's erasure
-/// pass counts each pending request older than it on the gauge
+/// pass counts each pending request older than it, less the time a legal hold
+/// covered the request's data, on the gauge
 /// `ravel_maintain_erasure_requests_past_deadline`, which the alert
 /// `RavelMaintainErasureRequestPastDeadline` reads. It must exceed
 /// [`erasure_seal_wait_bound_ns`], or a completion wait that is working
@@ -3298,8 +3299,8 @@ pub async fn bucket_erasure_completion_with_reach(
     bucket: &Bucket,
     pending: &[PendingErasureRequest],
 ) -> Result<BucketErasureCompletion> {
-    let (mut out, end) = served_set_answer(store, clock, config, lease, bucket, pending).await?;
-    if end == ServedSetEnd::ListsRewrite {
+    let (mut out, end, _) = served_set_answer(store, clock, config, lease, bucket, pending).await?;
+    if matches!(end, ServedSetEnd::ListsRewrite { .. }) {
         withhold_while_head_names_superseded(
             reach, store, clock, config, bucket, pending, &mut out,
         )
@@ -3319,13 +3320,15 @@ enum ServedSetEnd {
     /// tombstone, or under a legal hold. Its heads are not known.
     NotJudged,
     /// The bucket was judged and lists a rewrite record, so the HEAD check
-    /// applies and the chain gather finds the heads.
-    ListsRewrite,
+    /// applies and the chain gather finds the heads. `newest_ns` is the
+    /// latest `created_unix_ns` of those records.
+    ListsRewrite { newest_ns: i64 },
 }
 
 /// The served-set half of completion: every step of
-/// [`bucket_erasure_completion_with_reach`] before the HEAD check, and which
-/// return it took ([`ServedSetEnd`]).
+/// [`bucket_erasure_completion_with_reach`] before the HEAD check, which
+/// return it took ([`ServedSetEnd`]), and the `request_id`s whose scope the
+/// bucket is in ([`GatheredErasureCompletion::in_scope`]).
 async fn served_set_answer(
     store: &dyn ObjectStoreBackend,
     clock: &dyn Clock,
@@ -3333,10 +3336,10 @@ async fn served_set_answer(
     lease: &dyn LeaseCheck,
     bucket: &Bucket,
     pending: &[PendingErasureRequest],
-) -> Result<(BucketErasureCompletion, ServedSetEnd)> {
+) -> Result<(BucketErasureCompletion, ServedSetEnd, HashSet<String>)> {
     let mut out = BucketErasureCompletion::default();
     if pending.is_empty() {
-        return Ok((out, ServedSetEnd::NoHeads));
+        return Ok((out, ServedSetEnd::NoHeads, HashSet::new()));
     }
     // Not yet judgeable: `erasure_rewrite_bucket` defers the REWRITE to a later
     // pass (ADR-0064 decision 3 point 1), so completion must not run ahead of
@@ -3356,33 +3359,41 @@ async fn served_set_answer(
                     .insert(pending_request.request.request_id.clone());
             }
         }
-        return Ok((out, ServedSetEnd::NotJudged));
+        let in_scope = out.blocked.clone();
+        return Ok((out, ServedSetEnd::NotJudged, in_scope));
     }
     let listing = crate::read::list_bucket(store, bucket).await?;
     if listing.tombstone_key.is_some() {
         // A retention tombstone hides the whole bucket from every snapshot, so
         // it serves nothing and blocks no request.
-        return Ok((out, ServedSetEnd::NotJudged));
+        return Ok((out, ServedSetEnd::NotJudged, HashSet::new()));
     }
     if bucket_is_held(&listing, lease) {
         // Legal hold wins over erasure (ADR-0064 §6): the request stays pending
         // and the query-time filter keeps hiding the data until the hold clears.
         out.unresolved = true;
-        return Ok((out, ServedSetEnd::NotJudged));
+        // A failed read names no request, so none reads as paused by a hold
+        // that was not shown to overlap it.
+        let in_scope = match held_bucket_scope(store, config, bucket, &listing, pending).await {
+            Ok(in_scope) => in_scope,
+            Err(err) => {
+                tracing::warn!(
+                    signal = ?bucket.signal,
+                    shard = bucket.shard,
+                    ingest_hour_bucket = bucket.ingest_hour_bucket,
+                    error = %err,
+                    "erasure: could not read which requests a held bucket is in scope of; \
+                     their deadline clock is not paused for it this pass"
+                );
+                HashSet::new()
+            }
+        };
+        return Ok((out, ServedSetEnd::NotJudged, in_scope));
     }
 
     // Decode every compaction and rewrite record present, exactly as
     // `process_bucket` does before resolving supersession.
-    let mut compaction_records: Vec<(String, CompactionRecord)> =
-        Vec::with_capacity(listing.compaction_record_keys.len());
-    for key in &listing.compaction_record_keys {
-        compaction_records.push((key.clone(), get_compaction_record(store, key).await?));
-    }
-    let mut rewrite_records: Vec<(String, RewriteRecord)> =
-        Vec::with_capacity(listing.rewrite_record_keys.len());
-    for key in &listing.rewrite_record_keys {
-        rewrite_records.push((key.clone(), get_rewrite_record(store, key).await?));
-    }
+    let (compaction_records, rewrite_records) = decode_bucket_records(store, &listing).await?;
 
     // Build the query path's two exclusion sets. `excluded` names raw L0
     // identities that a compaction or rewrite superseded; `superseded_records`
@@ -3508,12 +3519,97 @@ async fn served_set_answer(
             out.blocked.insert(request.request_id.clone());
         }
     }
-    let end = if listing.rewrite_record_keys.is_empty() {
-        ServedSetEnd::NoHeads
-    } else {
-        ServedSetEnd::ListsRewrite
+    let end = match rewrite_records.iter().map(|(_, r)| r.created_unix_ns).max() {
+        None => ServedSetEnd::NoHeads,
+        Some(newest_ns) => ServedSetEnd::ListsRewrite { newest_ns },
     };
-    Ok((out, end))
+    let in_scope = requests_in_scope(
+        bucket,
+        config,
+        pending,
+        &l0_inputs,
+        &compaction_records,
+        &rewrite_records,
+    );
+    Ok((out, end, in_scope))
+}
+
+/// GET and decode every compaction and rewrite record `listing` names.
+#[allow(clippy::type_complexity)]
+async fn decode_bucket_records(
+    store: &dyn ObjectStoreBackend,
+    listing: &BucketListing,
+) -> Result<(
+    Vec<(String, CompactionRecord)>,
+    Vec<(String, RewriteRecord)>,
+)> {
+    let mut compactions = Vec::with_capacity(listing.compaction_record_keys.len());
+    for key in &listing.compaction_record_keys {
+        compactions.push((key.clone(), get_compaction_record(store, key).await?));
+    }
+    let mut rewrites = Vec::with_capacity(listing.rewrite_record_keys.len());
+    for key in &listing.rewrite_record_keys {
+        rewrites.push((key.clone(), get_rewrite_record(store, key).await?));
+    }
+    Ok((compactions, rewrites))
+}
+
+/// [`requests_in_scope`] of a bucket under legal hold, whose records the
+/// served-set answer does not read. Records only, no segment data.
+async fn held_bucket_scope(
+    store: &dyn ObjectStoreBackend,
+    config: &CompactorConfig,
+    bucket: &Bucket,
+    listing: &BucketListing,
+    pending: &[PendingErasureRequest],
+) -> Result<HashSet<String>> {
+    let (compactions, rewrites) = decode_bucket_records(store, listing).await?;
+    let l0_inputs = crate::read::load_inputs(
+        store,
+        bucket,
+        &listing.commit_keys,
+        config.input_read_concurrency,
+    )
+    .await?;
+    Ok(requests_in_scope(
+        bucket,
+        config,
+        pending,
+        &l0_inputs,
+        &compactions,
+        &rewrites,
+    ))
+}
+
+/// The pending requests this bucket is in the scope of: it could hold records
+/// from before the acknowledgement ([`bucket_in_scope_at_ack`]), and a record
+/// listed in it, superseded or not, overlaps the request's event-time window
+/// or is a rewrite that names the request. The rewrite's name is what keeps
+/// an erased bucket in scope once its inputs are swept.
+fn requests_in_scope(
+    bucket: &Bucket,
+    config: &CompactorConfig,
+    pending: &[PendingErasureRequest],
+    l0_inputs: &[crate::read::InputRecord],
+    compactions: &[(String, CompactionRecord)],
+    rewrites: &[(String, RewriteRecord)],
+) -> HashSet<String> {
+    let l0_inputs: Vec<&crate::read::InputRecord> = l0_inputs.iter().collect();
+    let compactions: Vec<&CompactionRecord> = compactions.iter().map(|(_, r)| r).collect();
+    let rewrites: Vec<&RewriteRecord> = rewrites.iter().map(|(_, r)| r).collect();
+    pending
+        .iter()
+        .map(|entry| &entry.request)
+        .filter(|request| {
+            bucket_in_scope_at_ack(bucket, request, config)
+                && (bucket_serves_subject(request, &l0_inputs, &compactions, &rewrites)
+                    || rewrites
+                        .iter()
+                        .flat_map(|record| &record.drops)
+                        .any(|drop| drop.request_id == request.request_id))
+        })
+        .map(|request| request.request_id.clone())
+        .collect()
 }
 
 /// The catalog half of completion (ADR-4747 decision (a), rule 1): block each
@@ -3820,6 +3916,8 @@ impl ErasureFirstSights {
 pub struct GatheredErasureCompletion {
     bucket: Bucket,
     served: BucketErasureCompletion,
+    in_scope: HashSet<String>,
+    newest_rewrite_ns: Option<i64>,
     commit_prefix: String,
     chains: Vec<HeadChain>,
     heads: Vec<String>,
@@ -3832,6 +3930,35 @@ impl GatheredErasureCompletion {
     /// The bucket gathered.
     pub fn bucket(&self) -> &Bucket {
         &self.bucket
+    }
+
+    /// The prefix of every commit, compaction and rewrite record key of the
+    /// bucket, the keys a legal hold is judged on.
+    pub fn commit_prefix(&self) -> &str {
+        &self.commit_prefix
+    }
+
+    /// The `request_id`s whose scope the bucket is in: it could hold records
+    /// from before the acknowledgement, and its records overlap the request's
+    /// event-time window or were rewritten for it. Answered for a bucket under
+    /// legal hold too, and empty when that bucket's records cannot be read.
+    /// The window is all that is compared: whether the subject occurs in the
+    /// bucket is not known before the rewrite reads it.
+    pub fn in_scope(&self) -> &HashSet<String> {
+        &self.in_scope
+    }
+
+    /// Whether the HEAD `reach` read was folded after the bucket's newest
+    /// rewrite. A request still held for a newer HEAD is then held only
+    /// because this process took its first sights after that fold, as after a
+    /// restart; otherwise no fold has published since the rewrite. The two
+    /// stamps are from the folder's and the rewriter's clocks, so it decides
+    /// an alarm, never a completion.
+    pub fn head_folded_after_rewrite(&self, reach: &SnapshotReachability) -> bool {
+        matches!(
+            (reach.head_created_ns(), self.newest_rewrite_ns),
+            (Some(head_ns), Some(rewrite_ns)) if head_ns > rewrite_ns
+        )
     }
 
     /// The keys of the rewrite records heading the bucket's chains, sorted.
@@ -3887,13 +4014,14 @@ pub async fn gather_erasure_completion(
     bucket: &Bucket,
     pending: &[PendingErasureRequest],
 ) -> Result<GatheredErasureCompletion> {
-    let (mut served, end) = served_set_answer(store, clock, config, lease, bucket, pending).await?;
+    let (mut served, end, in_scope) =
+        served_set_answer(store, clock, config, lease, bucket, pending).await?;
     let HeadChains {
         chains,
         heads,
         determined,
     } = match end {
-        ServedSetEnd::ListsRewrite => {
+        ServedSetEnd::ListsRewrite { .. } => {
             gather_head_chains(store, clock, config, bucket, pending, &mut served).await?
         }
         ServedSetEnd::NoHeads => HeadChains {
@@ -3911,6 +4039,11 @@ pub async fn gather_erasure_completion(
     Ok(GatheredErasureCompletion {
         bucket: *bucket,
         served,
+        in_scope,
+        newest_rewrite_ns: match end {
+            ServedSetEnd::ListsRewrite { newest_ns } => Some(newest_ns),
+            ServedSetEnd::NoHeads | ServedSetEnd::NotJudged => None,
+        },
         commit_prefix,
         chains,
         heads,
@@ -4575,6 +4708,39 @@ mod tests {
         assert!(
             list_all(&store, "").await.expect("list").is_empty(),
             "the rejected publish must write nothing"
+        );
+    }
+
+    /// A bucket whose superseded inputs are swept lists only the rewrite, which
+    /// serves nothing to the request it names. That name keeps the bucket in
+    /// the request's scope, so a hold's time there still counts as paused.
+    #[test]
+    fn a_rewritten_bucket_stays_in_scope_of_the_request_its_rewrite_names() {
+        let pending = [1, 2].map(|id| PendingErasureRequest {
+            request_key: "unused-in-memory-only".to_string(),
+            request: ErasureRequest {
+                created_unix_ns: sealed_now_ns(),
+                ..erasure_request(id, "alpha")
+            },
+        });
+        let named = pending[0].request.request_id.clone();
+        let rewrite = RewriteRecord {
+            drops: vec![RewriteDrop {
+                request_id: named.clone(),
+                dropped_count: 3,
+            }],
+            ..RewriteRecord::default()
+        };
+        assert_eq!(
+            requests_in_scope(
+                &bucket(),
+                &CompactorConfig::default(),
+                &pending,
+                &[],
+                &[],
+                &[("rewrite".to_string(), rewrite)],
+            ),
+            HashSet::from([named])
         );
     }
 

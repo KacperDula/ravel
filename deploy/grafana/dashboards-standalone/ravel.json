@@ -1687,7 +1687,7 @@
       "id": 106,
       "type": "timeseries",
       "title": "Erasure requests pending past the deadline",
-      "description": "Selective erasure requests the maintenance pass left pending: the age of the oldest by signal, and the count older than the fixed 72 h erasure_rewrite_deadline (right axis). Both gauges are per process over the (tenant, signal) pairs whose erasure pass it ran, so the age takes the max and the count the sum across replicas. A count above 0 fires RavelMaintainErasureRequestPastDeadline. A failed pending-request listing contributes nothing that cycle, so both can read low while it fails.",
+      "description": "Selective erasure requests the maintenance pass left pending: the age of the oldest by signal, and on the right axis the count older than the fixed 72 h erasure_rewrite_deadline and the count a legal hold overlaps, whose deadline the hold pauses. The gauges are per process over the (tenant, signal) pairs whose erasure pass it ran, so the age takes the max and the counts the sum across replicas. A past-deadline count above 0 fires RavelMaintainErasureRequestPastDeadline; the held count fires nothing. A failed pending-request listing contributes nothing that cycle, so all can read low while it fails.",
       "gridPos": {
         "h": 8,
         "w": 24,
@@ -1706,7 +1706,7 @@
           {
             "matcher": {
               "id": "byRegexp",
-              "options": "^past deadline .*$"
+              "options": "^(past deadline|legal hold) .*$"
             },
             "properties": [
               {
@@ -1719,7 +1719,7 @@
               },
               {
                 "id": "custom.axisLabel",
-                "value": "past deadline"
+                "value": "requests"
               }
             ]
           }
@@ -1743,6 +1743,15 @@
           },
           "legendFormat": "past deadline {{signal}}",
           "expr": "sum by (signal) (ravel_maintain_erasure_requests_past_deadline)"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds}"
+          },
+          "legendFormat": "legal hold {{signal}}",
+          "expr": "sum by (signal) (ravel_maintain_erasure_requests_held_by_legal_hold)"
         }
       ]
     },

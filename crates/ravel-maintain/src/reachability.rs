@@ -364,6 +364,16 @@ impl SnapshotReachability {
         })
     }
 
+    /// When the fold that wrote the cached HEAD started, on that folder's
+    /// clock, or `None` when HEAD is absent, unreadable or not read. For an
+    /// alarm only: no gate may clear a delete or a completion on it.
+    pub(crate) fn head_created_ns(&self) -> Option<i64> {
+        match self.head.as_ref()? {
+            HeadLoad::Present(head) => Some(head.created_unix_ns),
+            HeadLoad::Absent | HeadLoad::Unreadable => None,
+        }
+    }
+
     /// Load HEAD into this cache with `stamp`, drawn from the first-sight
     /// state with id `owner`, as its first-sight stamp; both are set before
     /// the GET is issued. A cache that already holds a HEAD keeps it, its

@@ -319,6 +319,12 @@ pub struct MaintenanceSafetyMetrics {
     /// The in-progress cycle's past-deadline accumulator: the SUM over the
     /// `(tenant, signal)` pairs whose erasure pass ran this cycle.
     erasure_requests_past_deadline_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    /// The published count of pending erasure requests a legal hold overlaps,
+    /// in the most recent completed cycle, paired with its accumulator as
+    /// `erasure_requests_past_deadline` is. Backs
+    /// `ravel_maintain_erasure_requests_held_by_legal_hold`.
+    erasure_requests_held_by_legal_hold: [AtomicU64; MAINTAINED_SIGNALS.len()],
+    erasure_requests_held_by_legal_hold_accum: [AtomicU64; MAINTAINED_SIGNALS.len()],
     /// The published count of pending erasure requests the HEAD check held in
     /// at least one judged bucket (ADR-4747 decision (a)), in the most recent
     /// completed cycle, paired with its accumulator as
@@ -913,23 +919,38 @@ impl MaintenanceSafetyMetrics {
     }
 
     /// Erasure requests of `signal` this process's most recent completed
-    /// maintenance cycle left pending with an age strictly greater than
-    /// [`ERASURE_REWRITE_DEADLINE_NS`], summed over the `(tenant, signal)`
-    /// pairs whose erasure pass it ran. Backs
-    /// `ravel_maintain_erasure_requests_past_deadline` (issue #1375).
+    /// maintenance cycle left pending with a deadline clock strictly past
+    /// [`ERASURE_REWRITE_DEADLINE_NS`] ([`ErasureRewritePass::deadline_clock_ns`]),
+    /// summed over the `(tenant, signal)` pairs whose erasure pass it ran.
+    /// Backs `ravel_maintain_erasure_requests_past_deadline` (issue #1375).
     pub fn erasure_requests_past_deadline(&self, signal: Signal) -> u64 {
         self.erasure_requests_past_deadline[signal_index(signal)].load(Ordering::Relaxed)
     }
 
+    /// Erasure requests of `signal` that cycle left pending with a bucket in
+    /// their scope under a legal hold, whatever their age, summed over the
+    /// same pairs. Backs `ravel_maintain_erasure_requests_held_by_legal_hold`
+    /// (issue #4782).
+    pub fn erasure_requests_held_by_legal_hold(&self, signal: Signal) -> u64 {
+        self.erasure_requests_held_by_legal_hold[signal_index(signal)].load(Ordering::Relaxed)
+    }
+
     /// One `(tenant, signal)` erasure pass's pending figures, folded into the
     /// current cycle: `oldest_age_ns` raises the age accumulator to the
-    /// maximum and `past_deadline` adds to the past-deadline count. Published
+    /// maximum, and `past_deadline` and `held` add to their counts. Published
     /// by [`publish_scan_cycle`](Self::publish_scan_cycle).
-    pub fn record_erasure_pending(&self, signal: Signal, oldest_age_ns: i64, past_deadline: u64) {
+    pub fn record_erasure_pending(
+        &self,
+        signal: Signal,
+        oldest_age_ns: i64,
+        past_deadline: u64,
+        held: u64,
+    ) {
         let index = signal_index(signal);
         self.erasure_oldest_pending_age_ns_accum[index].fetch_max(oldest_age_ns, Ordering::Relaxed);
         self.erasure_requests_past_deadline_accum[index]
             .fetch_add(past_deadline, Ordering::Relaxed);
+        self.erasure_requests_held_by_legal_hold_accum[index].fetch_add(held, Ordering::Relaxed);
     }
 
     /// Pending erasure requests of `signal` that the HEAD check held in at
@@ -1216,6 +1237,7 @@ impl MaintenanceSafetyMetrics {
         for accum in self
             .erasure_requests_blocked_by_head_accum
             .iter()
+            .chain(&self.erasure_requests_held_by_legal_hold_accum)
             .chain(&self.erasure_requests_waiting_for_newer_head_accum)
             .chain(&self.erasure_first_sights_accum)
             .chain(&self.catalog_objects_held_by_legal_hold_accum)
@@ -1271,6 +1293,10 @@ impl MaintenanceSafetyMetrics {
             published.store(accum.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         for (published, accum) in [
+            (
+                &self.erasure_requests_held_by_legal_hold,
+                &self.erasure_requests_held_by_legal_hold_accum,
+            ),
             (
                 &self.erasure_requests_blocked_by_head,
                 &self.erasure_requests_blocked_by_head_accum,
@@ -4377,9 +4403,85 @@ struct ErasureRewritePass {
     /// equals the union of the values of `blocked_by_head`, and is kept as
     /// the pass-level set the tick sends.
     refold_hours: std::collections::BTreeSet<u32>,
+    /// Requests with a bucket in their scope under a legal hold this pass.
+    held: std::collections::BTreeSet<String>,
+    /// Per request, the longest any one bucket in its scope has been held
+    /// since the acknowledgement.
+    held_ns: std::collections::HashMap<String, i64>,
+    /// Per request the served set, the HEAD check or a newer HEAD that no
+    /// fold has published since the rewrite blocked in a bucket that no hold
+    /// covers now: the shortest any such bucket has been held, 0 for
+    /// one not shown to be in its scope. That bucket's erasure is owed
+    /// whatever is held elsewhere.
+    unheld_blocked_ns: std::collections::HashMap<String, i64>,
+    /// A shard's listing or a bucket's gather or judge failed, so a bucket
+    /// that is owed erasure can be missing from the three fields above.
+    incomplete: bool,
 }
 
 impl ErasureRewritePass {
+    /// Fold one judged bucket into the figures [`Self::deadline_clock_ns`]
+    /// reads. `reach` is the cache the bucket was judged through.
+    fn note_hold_time(
+        &mut self,
+        found: &ravel_maintain::erasure_rewrite::GatheredErasureCompletion,
+        completion: &BucketErasureCompletion,
+        reach: &ravel_maintain::SnapshotReachability,
+        hold: &dyn LeaseCheck,
+        pending: &[PendingErasureRequest],
+        now_ns: i64,
+    ) {
+        for request in pending.iter().map(|entry| &entry.request) {
+            let id = &request.request_id;
+            let mut held_ns = 0;
+            if found.in_scope().contains(id) {
+                held_ns = hold.held_ns(found.commit_prefix(), request.created_unix_ns, now_ns);
+                self.held_ns
+                    .entry(id.clone())
+                    .and_modify(|ns| *ns = held_ns.max(*ns))
+                    .or_insert(held_ns);
+                if completion.unresolved {
+                    self.held.insert(id.clone());
+                }
+            }
+            // Outside the scope test: a chain walk cut short blocks every
+            // request, with nothing to show which of them the bucket concerns.
+            //
+            // A wait for a newer HEAD counts unless a fold already followed
+            // the rewrite: first sights are in memory, so a restart repeats
+            // the wait, and on an idle tenant no later fold would end it.
+            if !completion.unresolved
+                && completion.blocked.contains(id)
+                && !(completion.held_for_newer_head.contains(id)
+                    && found.head_folded_after_rewrite(reach))
+            {
+                self.unheld_blocked_ns
+                    .entry(id.clone())
+                    .and_modify(|ns| *ns = held_ns.min(*ns))
+                    .or_insert(held_ns);
+            }
+        }
+    }
+
+    /// The time that counts against a pending request's deadline, out of the
+    /// `age_ns` since its acknowledgement, or `None` while a legal hold pauses
+    /// it (ADR-0064 §6). Only what a hold is shown to cover is taken off: a
+    /// pass that could not read every bucket, and a request in no held
+    /// bucket's scope, count in full.
+    fn deadline_clock_ns(&self, request_id: &str, age_ns: i64) -> Option<i64> {
+        if self.incomplete {
+            return Some(age_ns);
+        }
+        if let Some(held_ns) = self.unheld_blocked_ns.get(request_id) {
+            return Some(age_ns.saturating_sub(*held_ns));
+        }
+        if self.held.contains(request_id) {
+            return None;
+        }
+        let held_ns = self.held_ns.get(request_id).copied().unwrap_or(0);
+        Some(age_ns.saturating_sub(held_ns))
+    }
+
     /// Fold one judged bucket's completion into the pass.
     fn absorb(&mut self, completion: BucketErasureCompletion) {
         if completion.unresolved {
@@ -4490,6 +4592,7 @@ async fn erasure_rewrite_pass(
                      no completion written this tick, retried next tick"
                 );
                 pass.deferred = true;
+                pass.incomplete = true;
                 continue;
             }
         };
@@ -4629,6 +4732,7 @@ async fn erasure_rewrite_pass(
                 // rewrite failure: defer every request this tick rather than
                 // complete on an unverified view.
                 pass.deferred = true;
+                pass.incomplete = true;
                 tracing::warn!(
                     tenant = %tenant.to_hex(),
                     signal = ?signal,
@@ -4645,9 +4749,13 @@ async fn erasure_rewrite_pass(
         ravel_maintain::SnapshotReachability::new().with_read_gate(compactor.read_gate.clone());
     for found in &gathered {
         match judge_erasure_completion(&mut reach, sights, store, found).await {
-            Ok(completion) => pass.absorb(completion),
+            Ok(completion) => {
+                pass.note_hold_time(found, &completion, &reach, hold, pending, clock.now_ns());
+                pass.absorb(completion);
+            }
             Err(err) => {
                 pass.deferred = true;
+                pass.incomplete = true;
                 tracing::warn!(
                     tenant = %tenant.to_hex(),
                     signal = ?signal,
@@ -5125,7 +5233,15 @@ pub(crate) async fn run_erasure_pass(
                     }
                 }
             }
-            record_erasure_deadline(clock.now_ns(), tenant, signal, &pending, &completed, safety);
+            record_erasure_deadline(
+                clock.now_ns(),
+                tenant,
+                signal,
+                &pending,
+                &completed,
+                &pass,
+                safety,
+            );
             // Recorded on every pass that listed pending requests, deferred or
             // not, from the buckets it judged.
             let blocked_by_head: std::collections::BTreeSet<String> =
@@ -5227,39 +5343,60 @@ pub(crate) struct ErasurePassOutcome {
 /// The erasure deadline figures of one `(tenant, signal)` pass (issue #1375):
 /// every request in `pending` whose id is not in `completed` is still pending,
 /// aged from its own `created_unix_ns` to `now_ns` (floored at 0). Records the
-/// oldest age and the count older than [`ERASURE_REWRITE_DEADLINE_NS`] into
-/// the current cycle, and logs one WARN line per request past the deadline.
-/// The line names the tenant, signal, request id and age only: the request's
-/// predicate holds the subject, so it stays out of the line.
+/// oldest age, the count whose deadline clock
+/// ([`ErasureRewritePass::deadline_clock_ns`]: the age less the time a legal
+/// hold paused it) is past [`ERASURE_REWRITE_DEADLINE_NS`], and the count a
+/// legal hold overlaps into the current cycle. Logs one WARN line per request
+/// past the deadline and one INFO line naming the held ones. The lines name
+/// the tenant, signal, request id and times only: the request's predicate
+/// holds the subject, so it stays out of them.
 fn record_erasure_deadline(
     now_ns: i64,
     tenant: &TenantHash,
     signal: Signal,
     pending: &[PendingErasureRequest],
     completed: &HashSet<&str>,
+    pass: &ErasureRewritePass,
     safety: &MaintenanceSafetyMetrics,
 ) {
     let mut oldest_age_ns = 0i64;
     let mut past_deadline = 0u64;
+    let mut held: Vec<&str> = Vec::new();
     for entry in pending {
-        if completed.contains(entry.request.request_id.as_str()) {
+        let request_id = entry.request.request_id.as_str();
+        if completed.contains(request_id) {
             continue;
         }
         let age_ns = now_ns.saturating_sub(entry.request.created_unix_ns).max(0);
         oldest_age_ns = oldest_age_ns.max(age_ns);
-        if age_ns > ERASURE_REWRITE_DEADLINE_NS {
+        if pass.held.contains(request_id) {
+            held.push(request_id);
+        }
+        if let Some(clock_ns) = pass.deadline_clock_ns(request_id, age_ns)
+            && clock_ns > ERASURE_REWRITE_DEADLINE_NS
+        {
             past_deadline += 1;
             tracing::warn!(
                 tenant = %tenant.to_hex(),
                 signal = ?signal,
-                request_id = %entry.request.request_id,
+                request_id = %request_id,
                 age_seconds = age_ns / 1_000_000_000,
+                paused_seconds = (age_ns - clock_ns) / 1_000_000_000,
                 "maintenance: erasure request pending past its 72h erasure_rewrite_deadline; \
                  see the troubleshooting guide, Erasure request past its deadline"
             );
         }
     }
-    safety.record_erasure_pending(signal, oldest_age_ns, past_deadline);
+    if !held.is_empty() {
+        tracing::info!(
+            tenant = %tenant.to_hex(),
+            signal = ?signal,
+            request_ids = ?held,
+            "maintenance: erasure requests overlapped by a legal hold; the hold pauses their \
+             72h erasure_rewrite_deadline for the data it covers"
+        );
+    }
+    safety.record_erasure_pending(signal, oldest_age_ns, past_deadline, held.len() as u64);
 }
 
 /// The evidence for CompletionImpliesNoPreRewriteExposure (ADR-4326
@@ -8587,16 +8724,6 @@ mod tests {
 
     const D: i64 = ERASURE_REWRITE_DEADLINE_NS;
 
-    /// Protects every key, so `erasure_rewrite_bucket` returns `Held` for any
-    /// listed bucket and the pass defers: every pending request stays pending.
-    struct HoldEverything;
-
-    impl LeaseCheck for HoldEverything {
-        fn is_protected(&self, _key: &str) -> bool {
-            true
-        }
-    }
-
     /// One maintenance cycle's erasure passes at `now_ns`, bracketed as
     /// `run_discovery_cycle` brackets them: `begin_scan_cycle`, the Metrics
     /// pass of every tenant in order, `publish_scan_cycle`.
@@ -8716,8 +8843,9 @@ mod tests {
     }
 
     /// The test b fixture: tenant "acme" holds one request of age D + 5 h and
-    /// tenant "globex" two of ages 1 h and D + 1 h, all held by a legal hold,
-    /// judged in one cycle with acme first. Returns the metrics after it.
+    /// tenant "globex" two of ages 1 h and D + 1 h, judged in one cycle with
+    /// acme first. All stay pending: the cycle is the first to list their
+    /// rewrite records. Returns the metrics after it.
     async fn two_tenant_erasure_deadline_cycle() -> MaintenanceSafetyMetrics {
         const H: i64 = TEST_NS_PER_HOUR;
         let now_ns = TEST_ERASURE_NOW_NS + D + 5 * H;
@@ -8745,7 +8873,7 @@ mod tests {
         erasure_deadline_cycle(
             &store,
             now_ns,
-            &HoldEverything,
+            &ravel_maintain::NoLeases,
             &[acme.hash(), globex.hash()],
             &mut MaintainMemo::with_default_interval(),
             &safety,
@@ -8789,6 +8917,462 @@ mod tests {
                 body.lines().filter(|l| *l == line).count(),
                 1,
                 "expected exactly one sample line {line}:\n{body}"
+            );
+        }
+    }
+
+    /// The (past deadline, held by a legal hold) figures of the last cycle.
+    fn deadline_and_held(safety: &MaintenanceSafetyMetrics) -> (u64, u64) {
+        (
+            safety.erasure_requests_past_deadline(Signal::Metrics),
+            safety.erasure_requests_held_by_legal_hold(Signal::Metrics),
+        )
+    }
+
+    /// Set a legal hold on `scope` at `set_ns` and read the tenant's holds back
+    /// as a tick does.
+    async fn hold_scope(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        scope: &str,
+        set_ns: i64,
+    ) -> LegalHoldCheck {
+        write_hold_set(
+            store,
+            tenant,
+            Uuid::from_u128(0x4782),
+            set_ns,
+            scope,
+            "litigation",
+        )
+        .await
+        .expect("set hold");
+        LegalHoldCheck::refresh(store, tenant)
+            .await
+            .expect("read holds")
+    }
+
+    /// The commit-record prefix of the Metrics bucket (shard 0, `hour`).
+    fn metrics_bucket_prefix(tenant: &TenantHash, hour: u32) -> String {
+        keys::commit_shard_hour_prefix(tenant, Signal::Metrics, 0, hour).expect("bucket prefix")
+    }
+
+    /// One cycle that rewrites every bucket `hold` leaves free, then a fold, so
+    /// the next cycle through the returned memo waits only for held buckets.
+    /// Both run before [`TEST_ERASURE_NOW_NS`] plus the deadline.
+    async fn erase_unheld(
+        store: &Arc<MemoryStore>,
+        tenant: &TenantHash,
+        hold: &dyn LeaseCheck,
+    ) -> MaintainMemo {
+        const DUE: i64 = TEST_ERASURE_NOW_NS + D;
+        let mut memo = MaintainMemo::with_default_interval();
+        let safety = MaintenanceSafetyMetrics::default();
+        erasure_deadline_cycle(store, DUE - 2, hold, &[*tenant], &mut memo, &safety).await;
+        crate::erasure_e2e::fold_once(store.clone(), tenant, Signal::Metrics, 1, DUE - 1).await;
+        memo
+    }
+
+    /// #4782: acme's request is already past the deadline when a whole-tenant
+    /// hold is set: 0 past the deadline and 1 held. globex's late request,
+    /// under no hold, is still 1 past the deadline in the same cycle. Both
+    /// figures are also read from the rendered `/metrics`.
+    #[tokio::test]
+    async fn a_held_request_is_held_not_late_beside_another_tenants_late_one() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        let store = MemoryStore::new();
+        let acme = TenantId::new("acme");
+        let globex = TenantId::new("globex");
+        for tenant in [&acme, &globex] {
+            publish_erasable_bucket(&store, tenant).await;
+            submit_erasure_request(
+                &store,
+                &tenant.hash(),
+                Signal::Metrics,
+                Uuid::from_u128(0xE0),
+                TEST_ERASED_SUBJECT,
+                T,
+            )
+            .await;
+        }
+        let acme = acme.hash();
+        let scope = format!("t/{}/", acme.to_hex());
+        let hold = hold_scope(&store, &acme, &scope, T + D + 1).await;
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+
+        erasure_deadline_cycle(&store, T + D + 2, &hold, &[acme], &mut memo, &safety).await;
+        assert_eq!(deadline_and_held(&safety), (0, 1), "acme alone");
+        assert_eq!(
+            safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+            D + 2,
+            "the age gauge still runs from the acknowledgement"
+        );
+
+        erasure_deadline_cycle(
+            &store,
+            T + D + 2,
+            &hold,
+            &[acme, globex.hash()],
+            &mut memo,
+            &safety,
+        )
+        .await;
+        assert_eq!(deadline_and_held(&safety), (1, 1), "acme and globex");
+        let body = rendered_metrics(&safety);
+        for line in [
+            "ravel_maintain_erasure_requests_past_deadline{mode=\"maintain\",signal=\"metrics\"} 1",
+            "ravel_maintain_erasure_requests_held_by_legal_hold{mode=\"maintain\",signal=\"metrics\"} 1",
+            "ravel_maintain_erasure_requests_held_by_legal_hold{mode=\"maintain\",signal=\"logs\"} 0",
+        ] {
+            assert_eq!(body.lines().filter(|l| *l == line).count(), 1, "{line}");
+        }
+    }
+
+    /// #4782: once the hold clears, the held time stays off the deadline. The
+    /// request ran 1 h before the hold, so it is late 71 h after the clear and
+    /// not one nanosecond sooner, though its age is far past 72 h throughout.
+    /// A process that never saw the hold standing reads the same figures: the
+    /// set and clear records are the only source.
+    #[tokio::test]
+    async fn a_cleared_hold_leaves_only_the_unheld_time_on_the_deadline() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        const H: i64 = TEST_NS_PER_HOUR;
+        const CLEARED: i64 = T + D + 5 * H;
+        let store = Arc::new(MemoryStore::new());
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        publish_erasable_bucket(&store, &tenant_id).await;
+        submit_erasure_request(
+            &store,
+            &tenant,
+            Signal::Metrics,
+            Uuid::from_u128(0xE0),
+            TEST_ERASED_SUBJECT,
+            T,
+        )
+        .await;
+        let scope = format!("t/{}/", tenant.to_hex());
+        let held = hold_scope(&store, &tenant, &scope, T + H).await;
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        erasure_deadline_cycle(&store, CLEARED, &held, &[tenant], &mut memo, &safety).await;
+        assert_eq!(deadline_and_held(&safety), (0, 1), "while held");
+        assert_eq!(rewrite_records(&store, &tenant).await.len(), 0);
+
+        ravel_maintain::write_hold_clear(&store, &tenant, Uuid::from_u128(0x4783), CLEARED, &scope)
+            .await
+            .expect("clear hold");
+        let cleared = LegalHoldCheck::refresh(&store, &tenant)
+            .await
+            .expect("read holds");
+        assert!(cleared.is_empty());
+        for (now_ns, past) in [
+            (CLEARED + 1, 0),
+            (CLEARED + D - H, 0),
+            (CLEARED + D - H + 1, 1),
+        ] {
+            erasure_deadline_cycle(&store, now_ns, &cleared, &[tenant], &mut memo, &safety).await;
+            let fresh = MaintenanceSafetyMetrics::default();
+            erasure_deadline_cycle(
+                &store,
+                now_ns,
+                &cleared,
+                &[tenant],
+                &mut MaintainMemo::with_default_interval(),
+                &fresh,
+            )
+            .await;
+            for (process, safety) in [("same", &safety), ("fresh", &fresh)] {
+                assert_eq!(
+                    (
+                        deadline_and_held(safety),
+                        safety.erasure_oldest_pending_age_ns(Signal::Metrics),
+                    ),
+                    ((past, 0), now_ns - T),
+                    "{process} process, {} ns after the clear",
+                    now_ns - CLEARED
+                );
+            }
+        }
+        assert_eq!(
+            rewrite_records(&store, &tenant).await.len(),
+            1,
+            "the pass after the clear rewrote the bucket"
+        );
+
+        // A fold after the rewrite, then a restart: the request waits only for
+        // its own first sight, and the held time still stays off.
+        crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 1, CLEARED + 2)
+            .await;
+        for (now_ns, past) in [(CLEARED + D - H, 0), (CLEARED + D - H + 1, 1)] {
+            let mut memo = MaintainMemo::with_default_interval();
+            erasure_deadline_cycle(&store, now_ns, &cleared, &[tenant], &mut memo, &safety).await;
+            assert_eq!(
+                (
+                    deadline_and_held(&safety),
+                    safety.erasure_requests_waiting_for_newer_head(Signal::Metrics),
+                ),
+                ((past, 0), 1),
+                "folded and restarted, {} ns after the clear",
+                now_ns - CLEARED
+            );
+        }
+    }
+
+    /// #4782: a hold defers every pending request of the tenant and signal, but
+    /// pauses only those whose scope it overlaps. Two requests it defers
+    /// without overlapping stay late: one whose event-time window misses the
+    /// held bucket, and one acknowledged before the held bucket's hour opened.
+    #[tokio::test]
+    async fn a_request_deferred_by_a_hold_outside_its_scope_stays_late() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        const H: i64 = TEST_NS_PER_HOUR;
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let after_ack = u32::try_from(T / H + 5).expect("hour");
+        for (what, held_hour, window, want) in [
+            ("overlapping, the control", 0, (0, 0), (0, 1)),
+            ("window misses the held bucket", 0, (T - H, T), (1, 0)),
+            ("held hour opened after the ack", after_ack, (0, 0), (1, 0)),
+        ] {
+            let store = Arc::new(MemoryStore::new());
+            publish_erasable_bucket(&store, &tenant_id).await;
+            publish_erasable_bucket_at_hour(&store, &tenant_id, after_ack).await;
+            let request_id = Uuid::from_u128(0xE0);
+            submit_windowed_erasure_request(
+                &store,
+                &tenant,
+                Signal::Metrics,
+                request_id,
+                TEST_ERASED_SUBJECT,
+                T,
+                window,
+            )
+            .await;
+            let scope = metrics_bucket_prefix(&tenant, held_hour);
+            let hold = hold_scope(&store, &tenant, &scope, T + 1).await;
+            let mut memo = erase_unheld(&store, &tenant, &hold).await;
+            let safety = MaintenanceSafetyMetrics::default();
+            erasure_deadline_cycle(&store, T + D + 1, &hold, &[tenant], &mut memo, &safety).await;
+            assert_eq!(deadline_and_held(&safety), want, "{what}");
+            let done_key = keys::erasure_completion_key(&tenant, Signal::Metrics, request_id)
+                .expect("done key");
+            assert!(
+                store.get(&done_key, GetRange::Full).await.is_err(),
+                "{what}: deferred, so still pending"
+            );
+        }
+    }
+
+    /// #4782: a hold pauses the deadline for the data it covers only. Hour 5 is
+    /// held throughout; the request is held and late at once while hour 0,
+    /// which no hold covers, still serves the subject.
+    #[tokio::test]
+    async fn a_hold_does_not_hide_a_late_erasure_outside_it() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        let store = MemoryStore::new();
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        catalog_blocked_request(&store, &tenant_id, T).await;
+        publish_erasable_bucket_at_hour(&store, &tenant_id, 5).await;
+        let hold = hold_scope(&store, &tenant, &metrics_bucket_prefix(&tenant, 5), T + 1).await;
+        let safety = MaintenanceSafetyMetrics::default();
+        let mut memo = MaintainMemo::with_default_interval();
+        for (now_ns, want) in [(T + D, (0, 1)), (T + D + 1, (1, 1))] {
+            erasure_deadline_cycle(&store, now_ns, &hold, &[tenant], &mut memo, &safety).await;
+            assert_eq!(deadline_and_held(&safety), want, "at T + {}", now_ns - T);
+        }
+    }
+
+    /// #4782: hour 5 is held, and unheld hour 0 is rewritten but waits for a
+    /// newer catalog HEAD that no fold publishes: the request is late at once
+    /// past 72 h, with no HEAD and with one that predates the rewrite, and
+    /// still is after a restart. Once a fold has moved HEAD, only the held
+    /// bucket is left. A restart then makes the request wait for a newer HEAD
+    /// again, since first sights are in memory, and does not page for it.
+    #[tokio::test]
+    async fn an_unheld_bucket_stuck_on_a_newer_head_is_late_and_a_restart_is_not() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        let figures = |safety: &MaintenanceSafetyMetrics| {
+            (
+                deadline_and_held(safety),
+                safety.erasure_requests_waiting_for_newer_head(Signal::Metrics),
+            )
+        };
+        for old_head in [false, true] {
+            let store = Arc::new(MemoryStore::new());
+            publish_erasable_bucket_at_hour(&store, &tenant_id, 5).await;
+            if old_head {
+                crate::erasure_e2e::fold_once(store.clone(), &tenant, Signal::Metrics, 1, T).await;
+            }
+            publish_erasable_bucket(&store, &tenant_id).await;
+            submit_erasure_request(
+                &store,
+                &tenant,
+                Signal::Metrics,
+                Uuid::from_u128(0xE0),
+                TEST_ERASED_SUBJECT,
+                T,
+            )
+            .await;
+            let scope = metrics_bucket_prefix(&tenant, 5);
+            let hold = hold_scope(&store, &tenant, &scope, T + 1).await;
+            let safety = MaintenanceSafetyMetrics::default();
+            let mut memo = MaintainMemo::with_default_interval();
+            for (now_ns, past) in [(T + D, 0), (T + D + 1, 1)] {
+                erasure_deadline_cycle(&store, now_ns, &hold, &[tenant], &mut memo, &safety).await;
+                assert_eq!(
+                    figures(&safety),
+                    ((past, 1), 1),
+                    "old HEAD {old_head}, stuck at T + {}",
+                    now_ns - T
+                );
+            }
+            assert_eq!(rewrite_records(&store, &tenant).await.len(), 1);
+
+            for (folded, want) in [(false, ((1, 1), 1)), (true, ((0, 1), 1))] {
+                if folded {
+                    let now_ns = T + D + 2;
+                    crate::erasure_e2e::fold_once(
+                        store.clone(),
+                        &tenant,
+                        Signal::Metrics,
+                        1,
+                        now_ns,
+                    )
+                    .await;
+                }
+                erasure_deadline_cycle(
+                    &store,
+                    T + D + 3,
+                    &hold,
+                    &[tenant],
+                    &mut MaintainMemo::with_default_interval(),
+                    &safety,
+                )
+                .await;
+                assert_eq!(
+                    figures(&safety),
+                    want,
+                    "old HEAD {old_head}, restarted, folded {folded}"
+                );
+            }
+        }
+    }
+
+    /// #4782: a bucket that blocks a request without being shown to be in its
+    /// scope, as one whose supersession chain is cut short does, keeps the
+    /// whole age on the deadline although a hold overlaps the request elsewhere.
+    #[tokio::test]
+    async fn a_bucket_that_blocks_outside_the_shown_scope_is_not_paused() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        let store = MemoryStore::new();
+        let tenant = TenantId::new("acme").hash();
+        let request_id = Uuid::from_u128(0xE0);
+        submit_erasure_request(
+            &store,
+            &tenant,
+            Signal::Metrics,
+            request_id,
+            TEST_ERASED_SUBJECT,
+            T,
+        )
+        .await;
+        let pending = ravel_maintain::erasure_rewrite::pending_erasure_requests(
+            &store,
+            &tenant,
+            Signal::Metrics,
+        )
+        .await
+        .expect("pending requests");
+        let id = pending[0].request.request_id.clone();
+        let hold = hold_scope(&store, &tenant, &metrics_bucket_prefix(&tenant, 5), T + 1).await;
+        let mut memo = MaintainMemo::with_default_interval();
+        let empty_bucket = gather_erasure_completion(
+            memo.erasure_first_sights_mut(tenant, Signal::Metrics),
+            &store,
+            &FixedClock::new(T + D + 1),
+            &CompactorConfig::default(),
+            &hold,
+            &Bucket::new(tenant, Signal::Metrics, 0, 0),
+            &pending,
+        )
+        .await
+        .expect("gather");
+        assert!(empty_bucket.in_scope().is_empty());
+
+        let reach = ravel_maintain::SnapshotReachability::new();
+        let mut pass = ErasureRewritePass::default();
+        pass.held.insert(id.clone());
+        let mut completion = BucketErasureCompletion::default();
+        pass.note_hold_time(
+            &empty_bucket,
+            &completion,
+            &reach,
+            &hold,
+            &pending,
+            T + D + 1,
+        );
+        assert_eq!(pass.deadline_clock_ns(&id, D + 1), None, "only the hold");
+        completion.blocked.insert(id.clone());
+        pass.note_hold_time(
+            &empty_bucket,
+            &completion,
+            &reach,
+            &hold,
+            &pending,
+            T + D + 1,
+        );
+        assert_eq!(pass.deadline_clock_ns(&id, D + 1), Some(D + 1), "blocked");
+    }
+
+    /// #4782: what cannot be read is not paused. Hour 5 is held. With its own
+    /// commit record unreadable the overlap is unknown, so the request is late
+    /// and not held; with the unheld hour 0 unreadable the hold is known, but
+    /// whether hour 0 is erased is not, so the request is late and held.
+    #[tokio::test]
+    async fn a_request_whose_overlap_cannot_be_read_stays_late() {
+        const T: i64 = TEST_ERASURE_NOW_NS;
+        let tenant_id = TenantId::new("acme");
+        let tenant = tenant_id.hash();
+        for (unreadable_hour, want) in [(None, (0, 1)), (Some(5), (1, 0)), (Some(0), (1, 1))] {
+            let plan = match unreadable_hour {
+                Some(hour) => FaultPlan::empty().with_rule(
+                    Rule::new(Op::Get, ScriptedFault::Permanent("record GET".into()))
+                        .with_key_contains(metrics_bucket_prefix(&tenant, hour)),
+                ),
+                None => FaultPlan::empty(),
+            };
+            let memory = Arc::new(MemoryStore::new());
+            let store = FaultStore::new(memory.clone(), plan);
+            publish_erasable_bucket(&memory, &tenant_id).await;
+            publish_erasable_bucket_at_hour(&memory, &tenant_id, 5).await;
+            submit_erasure_request(
+                &memory,
+                &tenant,
+                Signal::Metrics,
+                Uuid::from_u128(0xE0),
+                TEST_ERASED_SUBJECT,
+                T,
+            )
+            .await;
+            let scope = metrics_bucket_prefix(&tenant, 5);
+            let hold = hold_scope(&memory, &tenant, &scope, T + 1).await;
+            let mut memo = erase_unheld(&memory, &tenant, &hold).await;
+            let safety = MaintenanceSafetyMetrics::default();
+            erasure_deadline_cycle(&store, T + D + 1, &hold, &[tenant], &mut memo, &safety).await;
+            assert_eq!(
+                store.fault_count(Op::Get, ravel_object_store::fault::FaultKind::Permanent) > 0,
+                unreadable_hour.is_some(),
+                "unreadable hour {unreadable_hour:?}: the fault fired"
+            );
+            assert_eq!(
+                deadline_and_held(&safety),
+                want,
+                "unreadable hour {unreadable_hour:?}"
             );
         }
     }
@@ -9038,7 +9622,7 @@ mod tests {
             erasure_deadline_cycle(
                 &store,
                 now_ns,
-                &HoldEverything,
+                &ravel_maintain::NoLeases,
                 &[tenant],
                 &mut MaintainMemo::with_default_interval(),
                 &safety,
@@ -10761,6 +11345,20 @@ mod tests {
         subject: &str,
         now_ns: i64,
     ) -> String {
+        submit_windowed_erasure_request(store, tenant, signal, request_id, subject, now_ns, (0, 0))
+            .await
+    }
+
+    /// [`submit_erasure_request`] with an event-time window, `(0, 0)` for none.
+    async fn submit_windowed_erasure_request(
+        store: &dyn ObjectStoreBackend,
+        tenant: &TenantHash,
+        signal: Signal,
+        request_id: Uuid,
+        subject: &str,
+        now_ns: i64,
+        (window_start_ns, window_end_ns): (i64, i64),
+    ) -> String {
         let request = ErasureRequest {
             format_version: ravel_commit::erasure::FORMAT_VERSION,
             tenant_hash: tenant.0.to_vec(),
@@ -10771,8 +11369,8 @@ mod tests {
                 key: TEST_SUBJECT_LABEL.to_string(),
                 value: subject.to_string(),
             }],
-            window_start_ns: 0,
-            window_end_ns: 0,
+            window_start_ns,
+            window_end_ns,
             reason: "dsar".to_string(),
         };
         ravel_commit::erasure::validate_request(&request).expect("valid request");
@@ -16013,7 +16611,7 @@ mod tests {
     fn a_scan_pass_keeps_the_interval_work_gauges() {
         let safety = MaintenanceSafetyMetrics::default();
         safety.begin_scan_cycle_scoped(PassScope::Full);
-        safety.record_erasure_pending(Signal::Logs, 7_000, 2);
+        safety.record_erasure_pending(Signal::Logs, 7_000, 2, 3);
         safety.record_catalog_sweep(
             Signal::Logs,
             &ravel_maintain::CatalogSweepOutcome {
@@ -16027,17 +16625,18 @@ mod tests {
             (
                 safety.erasure_oldest_pending_age_ns(Signal::Logs),
                 safety.erasure_requests_past_deadline(Signal::Logs),
+                safety.erasure_requests_held_by_legal_hold(Signal::Logs),
                 safety.catalog_objects_held_by_legal_hold(Signal::Logs),
             )
         };
-        assert_eq!(interval_gauges(&safety), (7_000, 2, 4));
+        assert_eq!(interval_gauges(&safety), (7_000, 2, 3, 4));
         assert_eq!(safety.units_scan_failed(Signal::Logs), 1);
 
         safety.begin_scan_cycle_scoped(PassScope::Scan);
         safety.publish_scan_cycle();
         assert_eq!(
             interval_gauges(&safety),
-            (7_000, 2, 4),
+            (7_000, 2, 3, 4),
             "a scan pass keeps the full pass's interval gauges"
         );
         assert_eq!(
@@ -16050,7 +16649,7 @@ mod tests {
         safety.publish_scan_cycle();
         assert_eq!(
             interval_gauges(&safety),
-            (0, 0, 0),
+            (0, 0, 0, 0),
             "the next full pass recomputes them"
         );
     }

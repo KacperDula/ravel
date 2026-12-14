@@ -6268,9 +6268,15 @@ pub struct MaintenanceSafetySignalSnapshot {
     /// `ravel_maintain_erasure_oldest_pending_request_age_seconds`.
     pub erasure_oldest_pending_age_ns: i64,
     /// Erasure requests of this signal that cycle left pending past the 72 h
-    /// `erasure_rewrite_deadline`, summed over those pairs. A gauge, rendered
-    /// as `ravel_maintain_erasure_requests_past_deadline`.
+    /// `erasure_rewrite_deadline`, less the time a legal hold paused it, summed
+    /// over those pairs. A gauge, rendered as
+    /// `ravel_maintain_erasure_requests_past_deadline`.
     pub erasure_requests_past_deadline: u64,
+    /// Erasure requests of this signal that cycle left pending with a bucket
+    /// in their scope under a legal hold (issue #4782), summed over those
+    /// pairs. A gauge, rendered as
+    /// `ravel_maintain_erasure_requests_held_by_legal_hold`.
+    pub erasure_requests_held_by_legal_hold: u64,
     /// Pending erasure requests of this signal the catalog HEAD check held in
     /// a bucket that cycle's passes judged (ADR-4747 decision (a)), summed
     /// over the pairs. A gauge, rendered as
@@ -6549,6 +6555,8 @@ impl MaintenanceSafetySnapshot {
                     units_scan_failed: metrics.units_scan_failed(signal),
                     erasure_oldest_pending_age_ns: metrics.erasure_oldest_pending_age_ns(signal),
                     erasure_requests_past_deadline: metrics.erasure_requests_past_deadline(signal),
+                    erasure_requests_held_by_legal_hold: metrics
+                        .erasure_requests_held_by_legal_hold(signal),
                     erasure_requests_blocked_by_head: metrics
                         .erasure_requests_blocked_by_head(signal),
                     erasure_requests_waiting_for_newer_head: metrics
@@ -7417,9 +7425,13 @@ fn render_maintain_safety_family(
         "ravel_maintain_erasure_requests_past_deadline",
         "Selective-erasure requests this process left pending older than the fixed 72h \
          erasure_rewrite_deadline in its most recent completed maintenance cycle, by signal, \
-         counted as for ravel_maintain_erasure_oldest_pending_request_age_seconds: held, \
+         counted as for ravel_maintain_erasure_oldest_pending_request_age_seconds: \
          deferred, catalog-blocked and failed-.done requests count, one whose .done that pass \
-         wrote or found present does not. A gauge, summed over the (tenant, signal) pairs whose \
+         wrote or found present does not. Time under a legal hold that covers a bucket in the \
+         request's scope does not count towards the 72h: such a request is counted in \
+         ravel_maintain_erasure_requests_held_by_legal_hold, and here too only while a bucket \
+         no hold covers is overdue or could not be read. A request a hold defers without \
+         overlapping it counts in full. A gauge, summed over the (tenant, signal) pairs whose \
          erasure pass this process ran: sum across maintain replicas for the fleet. A failed \
          pending-request listing contributes nothing that cycle, so this can read low while it \
          fails. Above 0 means an erasure is overdue; see the troubleshooting guide, Erasure \
@@ -7435,9 +7447,33 @@ fn render_maintain_safety_family(
         );
     }
 
+    write_header(
+        out,
+        "ravel_maintain_erasure_requests_held_by_legal_hold",
+        "Selective-erasure requests this process left pending in its most recent completed \
+         maintenance cycle with a bucket in their scope under a legal hold, by signal, whatever \
+         their age. The hold pauses their 72h erasure_rewrite_deadline for the data it covers \
+         (ADR-0064 section 6), so no alert ships for this gauge: it stays up for as long as the \
+         hold does. A request the hold only defers, with no bucket in its scope held, is not \
+         counted, and neither is one whose held bucket could not be read. A gauge, summed over \
+         the (tenant, signal) pairs whose erasure pass this process ran: sum across maintain \
+         replicas for the fleet. A failed pending-request listing contributes nothing that cycle.",
+        "gauge",
+    );
+    for signal in &snapshot.signals {
+        write_sample(
+            out,
+            "ravel_maintain_erasure_requests_held_by_legal_hold",
+            &labels(mode, signal.signal),
+            signal.erasure_requests_held_by_legal_hold,
+        );
+    }
+
     // Catalog waits of an erasure request's .done (ADR-4747 decision (a) and
     // the fold race amendment's decision point 6). The deadline gauges above
-    // page for any of them past 72 h; these say which wait holds it.
+    // page for any of them past 72 h, except a newer-HEAD wait a restart
+    // repeats while a legal hold pauses the request
+    // (`ErasureRewritePass::note_hold_time`); these say which wait holds it.
     write_header(
         out,
         "ravel_maintain_erasure_requests_blocked_by_head",
@@ -17372,6 +17408,7 @@ mod tests {
                     units_scan_failed: 2,
                     erasure_oldest_pending_age_ns: 0,
                     erasure_requests_past_deadline: 0,
+                    erasure_requests_held_by_legal_hold: 0,
                     erasure_requests_blocked_by_head: 0,
                     erasure_requests_waiting_for_newer_head: 0,
                     erasure_requests_without_refold_route: 0,
@@ -17404,6 +17441,7 @@ mod tests {
                     units_scan_failed: 0,
                     erasure_oldest_pending_age_ns: 0,
                     erasure_requests_past_deadline: 0,
+                    erasure_requests_held_by_legal_hold: 0,
                     erasure_requests_blocked_by_head: 0,
                     erasure_requests_waiting_for_newer_head: 0,
                     erasure_requests_without_refold_route: 0,
@@ -19275,6 +19313,7 @@ mod tests {
                 units_scan_failed: 1,
                 erasure_oldest_pending_age_ns: 1,
                 erasure_requests_past_deadline: 1,
+                erasure_requests_held_by_legal_hold: 1,
                 erasure_requests_blocked_by_head: 1,
                 erasure_requests_waiting_for_newer_head: 1,
                 erasure_requests_without_refold_route: 1,
@@ -19344,6 +19383,7 @@ mod tests {
                 || line.starts_with("ravel_maintain_units_scan_failed")
                 || line.starts_with("ravel_maintain_erasure_oldest_pending_request_age_seconds")
                 || line.starts_with("ravel_maintain_erasure_requests_past_deadline")
+                || line.starts_with("ravel_maintain_erasure_requests_held_by_legal_hold")
                 || line.starts_with("ravel_maintain_erasure_requests_blocked_by_head")
                 || line.starts_with("ravel_maintain_erasure_requests_waiting_for_newer_head")
                 || line.starts_with("ravel_maintain_erasure_requests_without_refold_route_total")
@@ -19379,8 +19419,8 @@ mod tests {
         }
     }
 
-    /// A fresh maintain process renders both erasure deadline gauges (issue
-    /// #1375) and the four ADR-4747 catalog-wait series at 0 for every
+    /// A fresh maintain process renders the erasure deadline gauges (issues
+    /// #1375 and #4782) and the four ADR-4747 catalog-wait series at 0 for every
     /// maintained signal before its first cycle, so a rule reads 0 rather than
     /// nothing.
     #[test]
@@ -19427,6 +19467,10 @@ mod tests {
                 "gauge",
             ),
             ("ravel_maintain_erasure_requests_past_deadline", "gauge"),
+            (
+                "ravel_maintain_erasure_requests_held_by_legal_hold",
+                "gauge",
+            ),
             ("ravel_maintain_erasure_requests_blocked_by_head", "gauge"),
             (
                 "ravel_maintain_erasure_requests_waiting_for_newer_head",

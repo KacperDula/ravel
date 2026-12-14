@@ -164,6 +164,13 @@ pub trait LeaseCheck: Send + Sync {
     fn hold_source(&self) -> Option<&crate::legal_hold::HoldSource> {
         None
     }
+
+    /// The nanoseconds of `[from_ns, to_ns)` during which a legal hold, active
+    /// or since cleared, covered every key under `prefix`. `0`, the default,
+    /// is for a lease that keeps no history: a deadline clock then runs on.
+    fn held_ns(&self, _prefix: &str, _from_ns: i64, _to_ns: i64) -> i64 {
+        0
+    }
 }
 
 /// The shipped [`LeaseCheck`]: nothing is ever protected, so the

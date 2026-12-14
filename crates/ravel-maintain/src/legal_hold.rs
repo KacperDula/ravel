@@ -263,6 +263,7 @@ impl HoldSource {
     pub async fn current(&self, store: &dyn ObjectStoreBackend) -> Result<LegalHoldCheck> {
         let records = load_hold_records(store, &self.tenant, Some(&self.cache)).await?;
         Ok(LegalHoldCheck {
+            intervals: hold_intervals(&records),
             held_prefixes: fold_active_holds(records),
             source: None,
         })
@@ -295,6 +296,9 @@ pub struct LegalHoldCheck {
     /// Active held key-prefixes (each scope whose latest record is a set),
     /// sorted and deduplicated for a deterministic snapshot.
     held_prefixes: Vec<String>,
+    /// Every span of time a scope was held, cleared holds included, for
+    /// [`LeaseCheck::held_ns`]. Never consulted to protect a key.
+    intervals: Vec<HoldInterval>,
     /// Where each delete batch re-reads the hold set. `None` on
     /// [`Self::empty`] and on a snapshot [`HoldSource::current`] returned.
     source: Option<Arc<HoldSource>>,
@@ -312,8 +316,8 @@ impl LegalHoldCheck {
     /// delete batch still re-reads through `source`.
     pub fn empty_with_source(source: Arc<HoldSource>) -> Self {
         LegalHoldCheck {
-            held_prefixes: Vec::new(),
             source: Some(source),
+            ..LegalHoldCheck::default()
         }
     }
 
@@ -337,8 +341,8 @@ impl LegalHoldCheck {
     ) -> Result<Self> {
         let current = source.current(store).await?;
         Ok(LegalHoldCheck {
-            held_prefixes: current.held_prefixes,
             source: Some(source),
+            ..current
         })
     }
 
@@ -370,6 +374,34 @@ impl LeaseCheck for LegalHoldCheck {
 
     fn hold_source(&self) -> Option<&HoldSource> {
         self.source.as_deref()
+    }
+
+    /// The length of the union of the intervals whose scope is a prefix of
+    /// `prefix`. A scope narrower than `prefix` left some of it unheld, so it
+    /// adds nothing.
+    fn held_ns(&self, prefix: &str, from_ns: i64, to_ns: i64) -> i64 {
+        let mut spans: Vec<(i64, i64)> = self
+            .intervals
+            .iter()
+            .filter(|interval| prefix.starts_with(interval.scope.as_str()))
+            .map(|interval| {
+                (
+                    interval.set_ns.max(from_ns),
+                    interval.cleared_ns.unwrap_or(to_ns).min(to_ns),
+                )
+            })
+            .collect();
+        spans.sort_unstable();
+        let mut held_ns = 0i64;
+        let mut counted_to = from_ns;
+        for (start, end) in spans {
+            let start = start.max(counted_to);
+            if end > start {
+                held_ns = held_ns.saturating_add(end.saturating_sub(start));
+                counted_to = end;
+            }
+        }
+        held_ns
     }
 }
 
@@ -577,6 +609,41 @@ fn fold_active_holds(records: Vec<HoldRecord>) -> Vec<String> {
         .collect();
     active.sort();
     active
+}
+
+/// One span of time a scope was held: from the `set` that activated it to the
+/// `clear` that released it, or open while it is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HoldInterval {
+    scope: String,
+    set_ns: i64,
+    cleared_ns: Option<i64>,
+}
+
+/// The history [`fold_active_holds`] discards, in the same record order
+/// (`(ts_ns, op.rank())` per scope), so a scope is active there exactly when
+/// its last interval here is open. A `set` on a held scope and a `clear` on a
+/// released one change nothing. Hold records are never deleted, so this
+/// covers every hold the tenant ever had.
+fn hold_intervals(records: &[HoldRecord]) -> Vec<HoldInterval> {
+    let mut ordered: Vec<&HoldRecord> = records.iter().collect();
+    ordered.sort_by_key(|rec| (rec.scope.as_str(), rec.ts_ns, rec.op.rank()));
+    let mut intervals: Vec<HoldInterval> = Vec::new();
+    for rec in ordered {
+        let open = intervals
+            .last_mut()
+            .filter(|last| last.scope == rec.scope && last.cleared_ns.is_none());
+        match (rec.op, open) {
+            (HoldOp::Set, None) => intervals.push(HoldInterval {
+                scope: rec.scope.clone(),
+                set_ns: rec.ts_ns,
+                cleared_ns: None,
+            }),
+            (HoldOp::Clear, Some(open)) => open.cleared_ns = Some(rec.ts_ns),
+            (HoldOp::Set, Some(_)) | (HoldOp::Clear, None) => {}
+        }
+    }
+    intervals
 }
 
 /// List and decode every legal-hold record for a tenant from
@@ -887,6 +954,62 @@ mod tests {
         assert_eq!(active, vec!["t/a/".to_string()]);
     }
 
+    /// Held time counts every covering hold once, cleared ones included, inside
+    /// the asked window only. Records arrive unordered, as a listing gives them.
+    #[test]
+    fn held_ns_is_the_union_of_covering_holds_inside_the_window() {
+        let check = |records: Vec<HoldRecord>| LegalHoldCheck {
+            intervals: hold_intervals(&records),
+            ..LegalHoldCheck::default()
+        };
+        let bucket = "t/a/m/c/0000/h/";
+        for (what, records, want) in [
+            ("no hold", vec![], 0),
+            (
+                "cleared",
+                vec![clear("t/a/", 300), set("t/a/", 200)],
+                300 - 200,
+            ),
+            ("still open", vec![set("t/a/", 900)], 1_000 - 900),
+            ("set before the window", vec![set("t/a/", 1)], 1_000 - 100),
+            (
+                "cleared before the window",
+                vec![set("t/a/", 1), clear("t/a/", 50)],
+                0,
+            ),
+            ("set after the window", vec![set("t/a/", 2_000)], 0),
+            (
+                "set again while held, then held a second time",
+                vec![
+                    set("t/a/", 200),
+                    set("t/a/", 250),
+                    clear("t/a/", 300),
+                    clear("t/a/", 350),
+                    set("t/a/", 400),
+                    clear("t/a/", 450),
+                ],
+                (300 - 200) + (450 - 400),
+            ),
+            (
+                "two scopes that overlap in time",
+                vec![
+                    set("t/a/", 200),
+                    clear("t/a/", 400),
+                    set("t/a/m/", 300),
+                    clear("t/a/m/", 500),
+                ],
+                500 - 200,
+            ),
+            (
+                "another signal, and one record of the bucket",
+                vec![set("t/a/l/", 200), set("t/a/m/c/0000/h/x.commit", 200)],
+                0,
+            ),
+        ] {
+            assert_eq!(check(records).held_ns(bucket, 100, 1_000), want, "{what}");
+        }
+    }
+
     /// Build a bare [`LogRecord`] carrying only the given attrs, enough to drive
     /// [`parse_hold_record`] directly.
     fn record_with_attrs(attrs: Vec<(String, AttrValue)>) -> LogRecord {
@@ -948,7 +1071,7 @@ mod tests {
     fn prefix_match_is_scope_containment() {
         let snapshot = LegalHoldCheck {
             held_prefixes: vec!["t/acme/m/l0/0007/".to_string()],
-            source: None,
+            ..LegalHoldCheck::default()
         };
         assert!(snapshot.is_protected("t/acme/m/l0/0007/w.10.0000000000000000001.h"));
         assert!(!snapshot.is_protected("t/acme/m/l0/0008/other"));

@@ -1400,13 +1400,17 @@ corroborates that entry and is not a primary alarm.
 **Symptom.** `ravel_maintain_erasure_requests_past_deadline > 0`
 
 **Cause.** A selective erasure request is still pending more than 72 h
-(`erasure_rewrite_deadline`) after its acknowledgement. The deadline is a
+(`erasure_rewrite_deadline`) after its acknowledgement, not counting time
+under a legal hold that overlaps the request. The deadline is a
 fixed constant, not a flag. The maintenance pass withholds the request's
 `.done` while any of these holds:
 
 - A legal hold covers a bucket of the tenant and signal. The rewrite skips the
   bucket and no `.done` is written for any request of that tenant and signal
-  that tick.
+  that tick. A request the hold overlaps does not raise this alert for it: its
+  clock is paused, and `ravel_maintain_erasure_requests_held_by_legal_hold`
+  counts it. A request of the same tenant and signal that the hold does not
+  overlap is deferred too, its clock runs, and it does raise the alert.
 - The catalog resolver still serves the subject from a bucket in scope: a
   live L0 input or part that no rewrite superseded, or a commit record the
   store stamped after its bucket's late-commit cutoff, which stays raw while it
@@ -1457,7 +1461,11 @@ What the deadline guards is physical erasure from storage.
   maintain replicas.
 - The maintain log carries one `WARN` line per request past the deadline on
   every tick, `erasure request pending past its 72h erasure_rewrite_deadline`,
-  with the tenant hash, signal, `request_id` and `age_seconds`. The pass log
+  with the tenant hash, signal, `request_id`, `age_seconds` and
+  `paused_seconds`, the part of the age a legal hold paused. The `INFO` line
+  `erasure requests overlapped by a legal hold` names the ids a hold pauses
+  now; an id in both lines has overdue data outside the hold, or the pass could
+  not check every bucket. The pass log
   around it names why the `.done` was withheld: a bucket under legal hold, a
   completion withheld because the catalog resolver still serves the subject, a
   failed bucket rewrite, listing or completion check, or a failed `.done`
@@ -1510,7 +1518,7 @@ What the deadline guards is physical erasure from storage.
 
 | Cause | Action |
 |---|---|
-| Legal hold | A hold wins over erasure, so the alert fires for as long as the hold stands. The alert carries no tenant label, so a silence on it hides every other tenant's late request on that signal too; compare the count against the late requests the `WARN` lines name for the held tenant. Do not release a hold to silence a page. |
+| Legal hold on other data of the tenant and signal | The request the `WARN` line names is not overlapped by the hold, so its data is rewritten as usual, but its `.done` waits until no listed bucket of that tenant and signal is held. `ravel-cli hold list --tenant <name>` shows the scopes. Do not release a hold to silence a page, and do not silence the alert: it carries no tenant label, so a silence hides every other tenant's late request on that signal too. |
 | Catalog resolver still serves the subject | Check for a late commit record in the bucket: see [late commit records](#late-commit-records). Otherwise inspect the bucket with `ravel-cli maintain status`. |
 | Unsealed bucket, unwritable object, or failed rewrite | The bucket open at the acknowledgement seals within 4 h 5 min on the defaults, well inside the deadline, so a request past it is held by something else. For an unwritable object see [maintenance](maintenance.md#a-log-object-an-erasure-rewrite-cannot-rewrite). For a failed rewrite, fix the error the log names. |
 | Failed `.done` write | Check the maintain role's write grant on the tenant's `del/` prefix. The pass retries every tick. |

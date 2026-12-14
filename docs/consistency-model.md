@@ -926,7 +926,11 @@ pending past the deadline, beside
 `ravel_maintain_erasure_oldest_pending_request_age_seconds`; each request's
 age runs from its acknowledgement on the maintenance clock, and the shipped
 rule `RavelMaintainErasureRequestPastDeadline` fires when the count is above 0.
-The 72 h is a fixed threshold, not a configurable setting.
+The 72 h is a fixed threshold, not a configurable setting. Time under a legal
+hold that overlaps the request does not count towards it: the request is
+counted in `ravel_maintain_erasure_requests_held_by_legal_hold` instead, as
+[deletion-and-gc.md](deletion-and-gc.md) states under "paused, overlapping
+legal hold".
 
 The mechanism behind these bounds (the durable predicate record, the
 rewrite-and-supersede pass, the `.done` completion gate, the modifiers that
