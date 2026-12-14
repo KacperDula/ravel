@@ -5,13 +5,17 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
+use ravel_ingest::{Clock, SystemClock};
 use ravel_object_store::StoreMetrics;
 use ravel_object_store::memory::MemoryStore;
 use ravel_server::health_listener::{HEARTBEAT_INTERVAL, HealthListener, Heartbeat};
 use ravel_server::{FoldTaskConfig, Mode, ServerConfig};
 use ravel_types::TenantId;
+use tokio::sync::watch;
 
 const TOKEN: &str = "testtoken";
 
@@ -1544,11 +1548,9 @@ async fn scrape(running: &ravel_server::Running) -> String {
         .expect("metrics body is text")
 }
 
-/// Asserts `ravel_health_heartbeat_age_seconds` renders exactly once and that
-/// its value is under one heartbeat interval plus one more tick: an idle main
-/// runtime beats every [`HEARTBEAT_INTERVAL`], so a larger age means the
-/// heartbeat task is not running.
-fn assert_heartbeat_age_rendered(body: &str, context: &str) {
+/// The value of `ravel_health_heartbeat_age_seconds` in `body`, in seconds.
+/// Asserts the family renders exactly once, with one sample.
+fn heartbeat_age(body: &str, context: &str) -> f64 {
     let header = "# TYPE ravel_health_heartbeat_age_seconds gauge\n";
     assert_eq!(
         body.matches(header).count(),
@@ -1560,54 +1562,112 @@ fn assert_heartbeat_age_rendered(body: &str, context: &str) {
         .filter(|line| line.starts_with("ravel_health_heartbeat_age_seconds{"))
         .collect();
     assert_eq!(samples.len(), 1, "{context}: one sample:\n{body}");
-    let age: f64 = samples[0]
+    samples[0]
         .rsplit(' ')
         .next()
         .and_then(|value| value.parse().ok())
-        .expect("heartbeat age value");
-    let bound = (HEARTBEAT_INTERVAL * 2).as_secs_f64();
-    assert!(
-        (0.0..bound).contains(&age),
-        "{context}: heartbeat age {age} s on an idle server, want under {bound} s"
-    );
+        .expect("heartbeat age value")
+}
+
+/// Seconds from `start_ns` to `end_ns`, converted the way `/metrics` converts
+/// an age.
+fn seconds_between(start_ns: i64, end_ns: i64) -> f64 {
+    Duration::from_nanos(u64::try_from(end_ns - start_ns).expect("clock did not step back"))
+        .as_secs_f64()
 }
 
 /// ADR-1702 decision 11: the heartbeat age renders in every mode without
-/// `--listen-health`, from the heartbeat `start` builds and beats itself.
+/// `--listen-health`, from the heartbeat `start` builds itself. `start` stamps
+/// it, so its age is at most the time since just before the call, however
+/// slowly the host runs the test.
 #[tokio::test]
 async fn metrics_render_heartbeat_age_without_listen_health() {
     for mode in [Mode::All, Mode::Gateway, Mode::Query, Mode::Maintain] {
+        let before_start_ns = SystemClock.now_ns();
         let running = start_test_server(mode, u64::MAX, false).await;
-        let body = scrape(&running).await;
-        assert_heartbeat_age_rendered(&body, &format!("mode {mode:?}"));
+        let age = heartbeat_age(&scrape(&running).await, &format!("mode {mode:?}"));
+        let elapsed = seconds_between(before_start_ns, SystemClock.now_ns());
+        assert!(
+            (0.0..=elapsed).contains(&age),
+            "mode {mode:?}: heartbeat age {age} s, but start was called {elapsed} s ago"
+        );
         running.shutdown().await.expect("graceful shutdown");
     }
 }
 
 /// `start` must run the heartbeat task, not only build the heartbeat: a
 /// heartbeat is stamped at construction, so a first scrape reads a small age
-/// whether or not anything beats it. The second scrape comes after a real
-/// wait past the bound, which only a running task keeps the age under. The
-/// wait is on the wall clock because `start` beats a `SystemClock` heartbeat
-/// the test cannot step.
+/// whether or not anything beats it. An age shorter than the time since
+/// `mark_ns` proves a beat after it, at any host speed; without the task the
+/// age only grows. The second round proves the task keeps beating.
 #[tokio::test]
 async fn metrics_heartbeat_age_stays_bounded_while_start_beats() {
     let running = start_test_server(Mode::All, u64::MAX, false).await;
-    assert_heartbeat_age_rendered(&scrape(&running).await, "first scrape");
-    tokio::time::sleep(HEARTBEAT_INTERVAL * 5 / 2).await;
-    assert_heartbeat_age_rendered(
-        &scrape(&running).await,
-        "scrape 2.5 heartbeat intervals later",
-    );
+    for round in 1..=2 {
+        let mark_ns = SystemClock.now_ns();
+        let beat = async {
+            loop {
+                let scrape_ns = SystemClock.now_ns();
+                let age = heartbeat_age(&scrape(&running).await, &format!("round {round}"));
+                if age < seconds_between(mark_ns, scrape_ns) {
+                    break;
+                }
+                tokio::time::sleep(HEARTBEAT_INTERVAL / 10).await;
+            }
+        };
+        tokio::time::timeout(HANG_BOUND, beat)
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the heartbeat start built never beat"));
+    }
     running.shutdown().await.expect("graceful shutdown");
 }
 
-/// A clock that moves only when the test sets it.
-struct SteppedClock(std::sync::atomic::AtomicI64);
+/// How long a wait for the heartbeat task may take before the test reports it
+/// as stuck. Only a failing test reaches it.
+const HANG_BOUND: Duration = Duration::from_secs(60);
 
-impl ravel_ingest::Clock for SteppedClock {
+/// A clock that moves only when the test advances it. Its `sleep` completes
+/// once the clock reaches the deadline, and it counts `sleep` calls so a test
+/// can tell when the heartbeat task has beaten and is waiting again.
+struct SteppedClock {
+    now_ns: watch::Sender<i64>,
+    sleeps: watch::Sender<u64>,
+}
+
+impl SteppedClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now_ns: watch::Sender::new(1_800_000_000_000_000_000),
+            sleeps: watch::Sender::new(0),
+        })
+    }
+
+    fn advance(&self, by: Duration) {
+        let by_ns = i64::try_from(by.as_nanos()).expect("step fits i64");
+        self.now_ns.send_modify(|now| *now += by_ns);
+    }
+
+    async fn wait_for_sleeps(&self, count: u64) {
+        let mut sleeps = self.sleeps.subscribe();
+        tokio::time::timeout(HANG_BOUND, sleeps.wait_for(|sleeps| *sleeps >= count))
+            .await
+            .unwrap_or_else(|_| panic!("the heartbeat task never reached sleep {count}"))
+            .expect("the clock owns the sender");
+    }
+}
+
+impl Clock for SteppedClock {
     fn now_ns(&self) -> i64 {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        *self.now_ns.borrow()
+    }
+
+    fn sleep(&self, dur: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let deadline = self.now_ns() + i64::try_from(dur.as_nanos()).expect("fits i64");
+        let mut now_rx = self.now_ns.subscribe();
+        self.sleeps.send_modify(|sleeps| *sleeps += 1);
+        Box::pin(async move {
+            let _ = now_rx.wait_for(|now| *now >= deadline).await;
+        })
     }
 }
 
@@ -1618,8 +1678,7 @@ impl ravel_ingest::Clock for SteppedClock {
 /// `/healthz` (60 s bound) still passes.
 #[tokio::test]
 async fn metrics_and_health_listener_read_the_same_heartbeat() {
-    const BASE_NS: i64 = 1_800_000_000_000_000_000;
-    let clock = Arc::new(SteppedClock(std::sync::atomic::AtomicI64::new(BASE_NS)));
+    let clock = SteppedClock::new();
     let heartbeat = Heartbeat::new(clock.clone());
     let listener = HealthListener::bind(
         "127.0.0.1:0".parse().expect("valid loopback addr"),
@@ -1649,10 +1708,7 @@ async fn metrics_and_health_listener_read_the_same_heartbeat() {
         "/readyz at heartbeat age 0 s, so a later 503 is the heartbeat's"
     );
 
-    clock.0.store(
-        BASE_NS + 45 * 1_000_000_000,
-        std::sync::atomic::Ordering::SeqCst,
-    );
+    clock.advance(Duration::from_secs(45));
     let body = scrape(&running).await;
     let samples: Vec<&str> = body
         .lines()
@@ -1675,11 +1731,13 @@ async fn metrics_and_health_listener_read_the_same_heartbeat() {
 
 /// With `--listen-health`, `main` builds the heartbeat, spawns its task and
 /// binds the listener before `start_with_heartbeat`; `/metrics` renders the
-/// age of that same heartbeat, once.
+/// age of that same heartbeat, once: it grows between beats, returns to zero
+/// on a beat, and only grows once the task is stopped.
 #[tokio::test]
 async fn metrics_render_heartbeat_age_with_listen_health() {
     for mode in [Mode::All, Mode::Gateway, Mode::Query, Mode::Maintain] {
-        let heartbeat = Heartbeat::new(Arc::new(ravel_ingest::SystemClock));
+        let clock = SteppedClock::new();
+        let heartbeat = Heartbeat::new(clock.clone());
         let heartbeat_task = heartbeat.spawn();
         let listener = HealthListener::bind(
             "127.0.0.1:0".parse().expect("valid loopback addr"),
@@ -1688,12 +1746,31 @@ async fn metrics_render_heartbeat_age_with_listen_health() {
         .expect("health listener binds");
         let running = start_test_server_with(mode, u64::MAX, false, Some(heartbeat)).await;
         listener.attach_readiness(running.readiness());
+        let context = format!("mode {mode:?} with --listen-health");
 
-        let body = scrape(&running).await;
-        assert_heartbeat_age_rendered(&body, &format!("mode {mode:?} with --listen-health"));
+        clock.wait_for_sleeps(1).await;
+        clock.advance(HEARTBEAT_INTERVAL / 2);
+        let age = heartbeat_age(&scrape(&running).await, &context);
+        assert_eq!(age, 0.5, "{context}: half an interval after the stamp");
+
+        clock.advance(HEARTBEAT_INTERVAL / 2);
+        clock.wait_for_sleeps(2).await;
+        let age = heartbeat_age(&scrape(&running).await, &context);
+        assert_eq!(age, 0.0, "{context}: the task beat on its interval");
+
+        heartbeat_task.abort();
+        assert!(
+            heartbeat_task
+                .await
+                .expect_err("an aborted task")
+                .is_cancelled(),
+            "{context}: the heartbeat task stops on abort"
+        );
+        clock.advance(HEARTBEAT_INTERVAL * 3);
+        let age = heartbeat_age(&scrape(&running).await, &context);
+        assert_eq!(age, 3.0, "{context}: three intervals with no task to beat");
 
         running.shutdown().await.expect("graceful shutdown");
-        heartbeat_task.abort();
         tokio::task::spawn_blocking(move || listener.shutdown())
             .await
             .expect("health listener shutdown task")
