@@ -16,6 +16,16 @@
 //! their own, so losing a takeover race does not use up the settle of a
 //! `BeginTurn` whose acknowledgement was lost
 //! (`tests::a_takeover_race_does_not_consume_the_begin_turn_settle`).
+//! A `BeginTurn` refused `OwnershipLost` and one whose acknowledgement was
+//! lost each get one retry of their own too
+//! (`tests::a_lost_begin_turn_answer_after_an_ownership_retry_is_settled`).
+//! A second lost acknowledgement is settled by reading HEAD, with no further
+//! write: a turn active under this poller's epoch is handed out
+//! (`tests::a_second_lost_begin_turn_answer_is_settled_from_head`), a turn
+//! another owner took is not
+//! (`tests::a_second_lost_begin_turn_answer_after_a_takeover_hands_out_no_turn`),
+//! and a write that did not apply is `StoreUnavailable`
+//! (`tests::two_begin_turn_writes_that_did_not_apply_are_store_unavailable`).
 //! A poller whose pins do not exactly match an active turn's handler name,
 //! version and digest is refused `IncompatibleHandler` before any write
 //! (`tests::incompatible_handler_is_refused_before_any_write`).
@@ -249,7 +259,8 @@ impl Coordinator {
     }
 
     /// Take the agent over if due, then `BeginTurn`. A stale loaded root is
-    /// reloaded and tried once more.
+    /// reloaded and tried once more. An `OutcomeUnknown` from `BeginTurn` is
+    /// never returned.
     async fn dispatch_one(
         &self,
         agent: &AgentId,
@@ -258,7 +269,7 @@ impl Coordinator {
     ) -> Result<Option<TurnAssignment>, AgentError> {
         let mut takeover_retried = false;
         let mut begin_retried = false;
-        let mut begin_unknown = false;
+        let mut begin_unknowns = 0;
         loop {
             let Some(head) = self.cached(agent) else {
                 return Ok(None);
@@ -286,18 +297,53 @@ impl Coordinator {
                 fence: fence.clone(),
                 handlers: pins.to_vec(),
             });
-            let out = match self.execute(agent, &command).await {
-                Ok(out) => out,
-                // Re-running against the reloaded root resumes a turn whose
-                // `BeginTurn` landed without its acknowledgement.
-                Err(e)
-                    if matches!(e.kind, ErrorKind::OwnershipLost | ErrorKind::OutcomeUnknown)
-                        && !begin_retried =>
-                {
-                    begin_unknown = e.kind == ErrorKind::OutcomeUnknown;
+            let begun = match self.execute(agent, &command).await {
+                Ok(out) => {
+                    self.after_outcome(&out);
+                    match out.reply {
+                        Reply::TurnStarted(turn) | Reply::TurnResumed(turn) => {
+                            Some((out.head, turn))
+                        }
+                        _ => None,
+                    }
+                }
+                Err(e) if e.kind == ErrorKind::OwnershipLost && !begin_retried => {
                     begin_retried = true;
                     self.reload(agent).await?;
                     continue;
+                }
+                // `BeginTurn` has no operation handle to resolve. Re-running it
+                // once against the reloaded root resumes a turn that landed
+                // and begins one that did not; HEAD settles a second loss.
+                Err(e) if e.kind == ErrorKind::OutcomeUnknown => {
+                    begin_unknowns += 1;
+                    let mut fresh = self.reload(agent).await?;
+                    if begin_unknowns == 1 {
+                        continue;
+                    }
+                    let owned = holds(&fresh, &fence);
+                    let turn = fresh
+                        .active_turn
+                        .clone()
+                        .filter(|turn| owned && pins.iter().any(|p| pinned(p, turn)));
+                    if let Some(turn) = turn {
+                        let needs = dispatch_needs(&fresh);
+                        self.store.attach(agent, &mut fresh, &needs).await?;
+                        self.observe(agent, &fresh);
+                        Some((fresh, turn))
+                    } else if owned {
+                        return Err(refused(
+                            agent,
+                            ErrorKind::StoreUnavailable,
+                            "begin turn write did not apply",
+                        ));
+                    } else {
+                        return Err(refused(
+                            agent,
+                            ErrorKind::OwnershipLost,
+                            "another writer moved the agent on",
+                        ));
+                    }
                 }
                 Err(e) => {
                     if e.kind == ErrorKind::IncompatibleHandler {
@@ -308,22 +354,15 @@ impl Coordinator {
                     return Err(e);
                 }
             };
-            if begin_unknown {
-                self.metrics
-                    .outcome_unknown_resolved
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            self.after_outcome(&out);
-            let turn = match &out.reply {
-                Reply::TurnStarted(turn) | Reply::TurnResumed(turn) => turn.clone(),
-                _ => return Ok(None),
+            self.metrics
+                .outcome_unknown_resolved
+                .fetch_add(begin_unknowns, Ordering::Relaxed);
+            let Some((head, turn)) = begun else {
+                return Ok(None);
             };
             let expires = self.now().saturating_add(self.lease_ns());
             self.leases.grant(agent, worker, fence.epoch, expires);
-            return self
-                .assignment(agent, &out.head, &turn, &fence)
-                .await
-                .map(Some);
+            return self.assignment(agent, &head, &turn, &fence).await.map(Some);
         }
     }
 
@@ -426,6 +465,15 @@ fn dispatch_ready(head: &Head) -> bool {
     dispatch_needs(head)
         .into_iter()
         .all(|(list, need)| head.index.directory(list).missing(need).is_empty())
+}
+
+/// Whether `head` is live and still names `fence`'s owner and epoch, the
+/// kernel's own check on a fenced command.
+fn holds(head: &Head, fence: &OwnerFence) -> bool {
+    head.lifecycle == Lifecycle::Active
+        && head.incarnation == fence.incarnation
+        && head.owner_id == fence.owner_id
+        && head.epoch == fence.epoch
 }
 
 fn pinned(pin: &HandlerPin, turn: &ActiveTurn) -> bool {

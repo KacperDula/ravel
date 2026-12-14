@@ -1138,6 +1138,203 @@ async fn a_takeover_race_does_not_consume_the_begin_turn_settle() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_lost_begin_turn_answer_after_an_ownership_retry_is_settled() {
+    for (lost, kind) in [
+        (
+            ScriptedFault::DuplicateDelivery,
+            FaultKind::DuplicateDelivery,
+        ),
+        (
+            ScriptedFault::Transient("ack lost".to_string()),
+            FaultKind::Transient,
+        ),
+    ] {
+        let clock = clock();
+        // HEAD writes: create 1, enqueue 2, W1's takeover 3, another owner's
+        // activation 4 (W1's begin is then refused before any write), W1's
+        // second takeover 5, W1's begin 6.
+        let plan = FaultPlan::empty().with_rule(
+            Rule::new(Op::Put, lost)
+                .with_key_contains("/head")
+                .with_occurrence(Occurrence::Nth(6)),
+        );
+        let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+        let store = store_over(fault.clone(), &clock);
+        let c1 = coordinator(&store, &clock, 100);
+        let c2 = coordinator(&store, &clock, 200);
+        create(&c1, "o-1").await;
+        let sent = send(&c1, "o-1", "r-1", json!(1)).await;
+        let w1 = worker(&c1, "v1");
+
+        // The takeover reads HEAD first, the begin second.
+        let gate = fault.hold(Op::Get, Some("/head".to_string()), Occurrence::Nth(2));
+        let polling = {
+            let c1 = c1.clone();
+            let w1 = w1.clone();
+            tokio::spawn(async move { c1.poll(&poll_req(&w1, "v1", 0), Instant::now()).await })
+        };
+        gate.wait_until_held(1).await;
+        assert_eq!(
+            c2.activate(&agent_ref("o-1"), "w-other")
+                .await
+                .expect("activate"),
+            2
+        );
+        for id in gate.held() {
+            gate.release(id);
+        }
+        let leased = polling
+            .await
+            .expect("join")
+            .expect("poll")
+            .expect("W1 leased");
+        assert_eq!(fault.fault_count(Op::Put, kind), 1);
+        assert_eq!(leased.accept_seq, sent.accept_seq);
+        assert_eq!(
+            (leased.lease.owner_id.as_str(), leased.lease.epoch),
+            (w1.as_str(), 3)
+        );
+        assert_eq!(c1.metrics().takeovers, 2);
+        assert_eq!(c1.metrics().outcome_unknown_resolved, 1);
+        c1.commit(&completed(&leased.lease, json!("ok")))
+            .await
+            .expect("commit under the settled lease");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_lost_begin_turn_answer_is_settled_from_head() {
+    let clock = clock();
+    // HEAD writes: create, enqueue, takeover, a begin that does not apply,
+    // a begin that applies.
+    let plan = FaultPlan::empty().with_sequence(
+        Sequence::new(Op::Put)
+            .with_key_contains("/head")
+            .then_passthrough()
+            .then_passthrough()
+            .then_passthrough()
+            .then_fault(ScriptedFault::Transient("ack lost".to_string()))
+            .then_fault(ScriptedFault::DuplicateDelivery),
+    );
+    let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+    let store = store_over(fault.clone(), &clock);
+    let co = coordinator(&store, &clock, 100);
+    create(&co, "o-1").await;
+    let sent = send(&co, "o-1", "r-1", json!(1)).await;
+    let w = worker(&co, "v1");
+    let before = store.counters();
+    let leased = poll_now(&co, &w, "v1").await.expect("leased");
+    assert_eq!(fault.fault_count(Op::Put, FaultKind::Transient), 1);
+    assert_eq!(fault.fault_count(Op::Put, FaultKind::DuplicateDelivery), 1);
+    assert_eq!(
+        store.counters().since(&before).publish.cas,
+        3,
+        "the takeover and two begins"
+    );
+    assert_eq!(leased.accept_seq, sent.accept_seq);
+    assert_eq!(co.metrics().outcome_unknown_resolved, 2);
+    let h = head(&store, "o-1").await;
+    assert_eq!(
+        h.active_turn.expect("active turn").turn_id.to_hex(),
+        leased.lease.turn_id
+    );
+    assert_eq!(h.root_revision, leased.lease.observed_root_revision);
+    co.commit(&completed(&leased.lease, json!("ok")))
+        .await
+        .expect("commit under the settled lease");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_begin_turn_writes_that_did_not_apply_are_store_unavailable() {
+    let clock = clock();
+    // HEAD writes: create, enqueue, takeover, two begins that do not apply.
+    let plan = FaultPlan::empty().with_sequence(
+        Sequence::new(Op::Put)
+            .with_key_contains("/head")
+            .then_passthrough()
+            .then_passthrough()
+            .then_passthrough()
+            .then_fault(ScriptedFault::Transient("ack lost".to_string()))
+            .then_fault(ScriptedFault::Transient("ack lost".to_string())),
+    );
+    let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+    let store = store_over(fault.clone(), &clock);
+    let co = coordinator(&store, &clock, 100);
+    create(&co, "o-1").await;
+    send(&co, "o-1", "r-1", json!(1)).await;
+    let w = worker(&co, "v1");
+    let refused = co
+        .poll(&poll_req(&w, "v1", 0), Instant::now())
+        .await
+        .expect_err("neither begin applied");
+    assert_eq!(refused.kind, ErrorKind::StoreUnavailable);
+    assert_eq!(fault.fault_count(Op::Put, FaultKind::Transient), 2);
+    assert_eq!(co.metrics().outcome_unknown_resolved, 0);
+    assert!(head(&store, "o-1").await.active_turn.is_none());
+    let a = poll_now(&co, &w, "v1")
+        .await
+        .expect("leased on the next poll");
+    assert_eq!(a.lease.epoch, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_lost_begin_turn_answer_after_a_takeover_hands_out_no_turn() {
+    let clock = clock();
+    // HEAD writes: create, enqueue, W1's takeover, a begin that does not
+    // apply, a begin that applies.
+    let plan = FaultPlan::empty().with_sequence(
+        Sequence::new(Op::Put)
+            .with_key_contains("/head")
+            .then_passthrough()
+            .then_passthrough()
+            .then_passthrough()
+            .then_fault(ScriptedFault::Transient("ack lost".to_string()))
+            .then_fault(ScriptedFault::DuplicateDelivery),
+    );
+    let fault = Arc::new(FaultStore::new(MemoryStore::new(), plan));
+    let store = store_over(fault.clone(), &clock);
+    let c1 = coordinator(&store, &clock, 100);
+    let c2 = coordinator(&store, &clock, 200);
+    create(&c1, "o-1").await;
+    send(&c1, "o-1", "r-1", json!(1)).await;
+    let w1 = worker(&c1, "v1");
+    let w2 = worker(&c2, "v1");
+
+    // Reads: the takeover's, the first begin's, the reload after it, the
+    // second begin's, then the one that settles it.
+    let gate = fault.hold(Op::Get, Some("/head".to_string()), Occurrence::Nth(5));
+    let mut polling = {
+        let c1 = c1.clone();
+        let w1 = w1.clone();
+        tokio::spawn(async move { c1.poll(&poll_req(&w1, "v1", 0), Instant::now()).await })
+    };
+    tokio::select! {
+        () = gate.wait_until_held(1) => {}
+        polled = &mut polling => panic!("W1 answered before the settling read: {polled:?}"),
+    }
+    assert_eq!(fault.fault_count(Op::Put, FaultKind::DuplicateDelivery), 1);
+    clock.advance_ms(past_lease_and_grace());
+    let l2 = poll_now(&c2, &w2, "v1").await.expect("W2 leased");
+    for id in gate.held() {
+        gate.release(id);
+    }
+    let polled = polling.await.expect("join");
+    assert!(
+        matches!(polled, Ok(None)),
+        "W1's poll after losing the turn it began: {polled:?}"
+    );
+    assert_eq!(c1.metrics().outcome_unknown_resolved, 0);
+    let h = head(&store, "o-1").await;
+    assert_eq!(
+        (h.owner_id.as_str(), h.epoch),
+        (w2.as_str(), l2.lease.epoch)
+    );
+    c2.commit(&completed(&l2.lease, json!("ok")))
+        .await
+        .expect("W2 commits");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_poll_needs_no_registration_on_this_coordinator() {
     let clock = clock();
     let store = store_over(Arc::new(MemoryStore::new()), &clock);

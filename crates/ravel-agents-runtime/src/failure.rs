@@ -13,8 +13,9 @@
 //! [`Coordinator::settle_enqueue`]): the operation handle the error carries
 //! is resolved through `AgentStore::resolve` before anything is retried.
 //! `Takeover` is settled by re-reading HEAD in `ownership.rs`, and
-//! `BeginTurn` by reloading HEAD and running it once more in `dispatch.rs`;
-//! neither has an operation handle.
+//! `BeginTurn` by reloading HEAD and running it once more in `dispatch.rs`,
+//! then, if that answer is lost too, from HEAD alone; neither has an operation
+//! handle.
 //!
 //! A command whose input is already terminal is answered from HEAD without
 //! running it again, so a lost acknowledgement never produces a second

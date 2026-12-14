@@ -71,7 +71,7 @@ kills 4 to 3 inferred and 1 to 0 stale-owner fences, cold restart 108 to
 | `workers::cold_restart_across_seeds` | 112 turns | 104 | `c`'s page writes and result-page reads release `c` ahead of `w-restarted` past the script, leaving more inputs to the drain |
 
 The single-seed reproductions in `workers.rs` (seeds 0x5eed00db, 20000471
-and 4000067) run at the default page size whatever the variable says,
+and 12000370) run at the default page size whatever the variable says,
 since each names an interleaving found there.
 
 | Schedule | Fixed test | Batch test and pinned total |
@@ -79,7 +79,8 @@ since each names an interleaving found there.
 | Competing senders | `senders::competing_senders_take_distinct_accept_seqs` | `senders::competing_senders_across_seeds`: 108 HEAD CAS conflicts |
 | Duplicate and conflict | `senders::same_request_twice_is_a_duplicate`, `senders::same_id_different_payload_conflicts` | `senders::duplicate_and_conflict_across_seeds`: 36 duplicates, 92 conflicts |
 | Lost CAS response (acceptance test) | `senders::lost_cas_response_followed_by_later_revisions_still_resolves_the_same_operation`, `senders::a_driver_taking_the_newest_receipt_diverges` | `senders::lost_cas_response_across_seeds`: lost write landed first/second/third 44/11/9 times, 28 conflicts |
-| Worker killed at a publication boundary | `workers::worker_killed_{before,after}_{begin_turn_cas,output_put,commit_cas}` (six tests) | `workers::worker_kills_across_seeds`: 28 crashes, 19 runs where `DuplicateDelivery` fired (each a lost acknowledgement of an applied write or a conflicted CAS answered `Transient`), 2 inferred events, 0 stale-owner fences, 0 false negatives, 0 sends retried past the CAS bound, 0 escaped `OutcomeUnknown` |
+| Worker killed at a publication boundary | `workers::worker_killed_{before,after}_{begin_turn_cas,output_put,commit_cas}` (six tests) | `workers::worker_kills_across_seeds`: 28 crashes, 19 runs where `DuplicateDelivery` fired (each a lost acknowledgement of an applied write or a conflicted CAS answered `Transient`), 2 inferred events, 0 stale-owner fences, 0 false negatives, 0 sends retried past the CAS bound, 10 lost answers settled by `w1` |
+| `BeginTurn` answer lost after an ownership retry | `workers::a_lost_begin_turn_answer_after_a_spent_retry_is_settled_by_the_poll` (seed 12000370): 1 crash, 1 lost answer, settled | covered by `workers::worker_kills_across_seeds`, which fails on any `OutcomeUnknown` that reaches a worker |
 | Suspended worker after a takeover | `workers::suspended_worker_commit_is_refused_after_takeover` | `workers::suspended_worker_across_seeds`: 31 takeovers before the suspended commit |
 | Enqueue racing a completion | `races::enqueue_racing_completion_rebases_and_keeps_the_input` | `races::enqueue_racing_completion_across_seeds`: 42 commit-time conflicts |
 | Cancel racing a completion | `races::cancel_racing_completion_one_wins` | `races::cancel_racing_completion_across_seeds`: cancel won 46 of 64 |
@@ -110,7 +111,8 @@ seed `0x5eed00db` instead. It moved two single-seed pins found under the
 old poll as well: the starved send is pinned from seed 20000471, which
 also crashes a worker (no seed in the 512-seed windows of days 1 to 450
 starves the send with no other event; 392000268 also fences a stale
-owner), and the escaped `OutcomeUnknown` from seed 4000067. Each worker process sweeps on every idle poll with one LIST a
+owner), and the `BeginTurn` answer lost after an ownership retry from seed
+12000370. Each worker process sweeps on every idle poll with one LIST a
 pass (`drive::poll_sweep`), which goes to the directory half; a client
 process sweeps with the runtime's default caps (`Rig::client_proc`), so a
 pass a timer schedule runs lists both halves.
@@ -191,18 +193,6 @@ Each of these is a test in the crate:
   machine cannot express the ownership fence.
 - `workers::lost_commit_ack_then_takeover_is_a_known_false_negative`: an
   applied commit can answer `OwnershipLost`.
-- `workers::a_lost_begin_turn_answer_after_a_spent_retry_is_settled_by_the_poll`
-  (ignored): a poll whose `BeginTurn` CAS lost its answer once and was
-  retried, then lost the retry's answer too, hands `OutcomeUnknown` to the
-  worker instead of settling it (issue #3425). The runtime spends one retry
-  flag on both `OwnershipLost` and `OutcomeUnknown`. Seed 4000067 reaches
-  it, and so do 12000370 and 16000166 in 512-seed windows; none of the
-  default seeds does.
-  `drive::map_error` reports `OutcomeUnknown` as unmappable, and
-  `workers::kills` counts this one shape (`escaped_unknown`, pinned 0 on the
-  default batch, and 1 by
-  `workers::a_lost_begin_turn_answer_after_a_spent_retry_escapes_the_poll_today`)
-  instead of failing the batch. `checked` fails on any other unmappable call.
 - `drive` maps a crashed step whose root holds only its journaled start,
   after a cancel, to an inferred `OwnershipLost`
   (`drive::tests::a_step_crashed_after_journaling_past_a_cancel_infers_ownership_lost`):

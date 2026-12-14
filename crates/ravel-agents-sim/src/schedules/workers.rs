@@ -242,16 +242,7 @@ fn kills_at(seed: u64, limits: StoreLimits) -> KillCounts {
     let out = run(&rig, seed, script, actors).expect("schedule");
     drain(&rig, seed);
     let run = rig.build().expect("build");
-    // The suspected defect
-    // `a_lost_begin_turn_answer_after_a_spent_retry_is_settled_by_the_poll`
-    // pins: counted, so a batch that reaches it still checks every other
-    // seed.
-    let (escaped, unmappable): (Vec<_>, Vec<_>) = run
-        .unmappable
-        .iter()
-        .partition(|u| u.as_str() == ESCAPED_UNKNOWN);
-    sim_assert!(out, unmappable.is_empty(), "{unmappable:?}");
-    let escaped_unknown = escaped.len();
+    sim_assert!(out, run.unmappable.is_empty(), "{:?}", run.unmappable);
     let known =
         past_known_divergences(&run).unwrap_or_else(|d| panic!("{d}\n{}", out.failure_context()));
     // The one refusal a kill schedule reaches: a send whose HEAD CAS lost
@@ -274,13 +265,8 @@ fn kills_at(seed: u64, limits: StoreLimits) -> KillCounts {
     // calls the store for real and answers Transient either way, so a
     // firing is an applied write whose acknowledgement was lost or a
     // conflicted CAS whose conflict was hidden.
-    let w1_cas = rig
-        .proc_named("w1")
-        .expect("w1")
-        .store
-        .counters()
-        .publish
-        .cas;
+    let w1 = rig.proc_named("w1").expect("w1");
+    let w1_cas = w1.store.counters().publish.cas;
     let fired = usize::from(w1_cas >= k);
     let expected = if fired == 1 {
         vec![((Op::Put, FaultKind::DuplicateDelivery), 1)]
@@ -306,12 +292,9 @@ fn kills_at(seed: u64, limits: StoreLimits) -> KillCounts {
         stale_owner: known.stale_owner,
         false_negatives: known.false_negatives,
         contended_sends,
-        escaped_unknown,
+        settled: w1.co.metrics().outcome_unknown_resolved,
     }
 }
-
-/// What the driver lists for a poll that handed `OutcomeUnknown` to `w1`.
-const ESCAPED_UNKNOWN: &str = "w1 poll: OutcomeUnknown reached the caller";
 
 /// Times a [`kills`] client sends one input before a `StoreUnavailable`
 /// fails the run.
@@ -329,8 +312,8 @@ struct KillCounts {
     false_negatives: usize,
     /// Sends refused `StoreUnavailable` and retried.
     contended_sends: usize,
-    /// Polls that answered `w1` `OutcomeUnknown`, a suspected defect.
-    escaped_unknown: usize,
+    /// Lost answers `w1`'s coordinator settled before `w1` ended.
+    settled: u64,
 }
 
 /// Divergences [`past_known_divergences`] answered past, by kind.
@@ -593,7 +576,7 @@ fn worker_kills_across_seeds() {
         totals.stale_owner += k.stale_owner;
         totals.false_negatives += k.false_negatives;
         totals.contended_sends += k.contended_sends;
-        totals.escaped_unknown += k.escaped_unknown;
+        totals.settled += k.settled;
         runs += 1;
     }
     pinned_by_page(
@@ -621,7 +604,7 @@ fn stale_owner_commit_after_takeover_is_fenced() {
             stale_owner: 1,
             false_negatives: 0,
             contended_sends: 0,
-            escaped_unknown: 0,
+            settled: 1,
         }
     );
 }
@@ -640,31 +623,23 @@ fn a_send_starved_past_the_cas_bound_is_refused_and_retried() {
             crashes: 1,
             fired: 1,
             contended_sends: 1,
+            settled: 1,
             ..KillCounts::default()
         }
     );
 }
 
-/// A seed outside the default batch. `w1`'s poll spends its one `BeginTurn`
-/// retry, then the retried `BeginTurn` CAS loses its answer, and the poll
-/// hands `OutcomeUnknown` to the caller with no settle read after the
-/// write: `Coordinator::poll` re-runs `BeginTurn` once under a single flag
-/// shared by `OwnershipLost` and `OutcomeUnknown`, so the second unknown
-/// escapes, where the runtime's failure module says `BeginTurn` is settled.
+/// A seed outside the default batch. `w1`'s poll spends its `OwnershipLost`
+/// retry, then the retried `BeginTurn` CAS loses its answer, which the poll
+/// settles: [`kills`] fails when an `OutcomeUnknown` reaches `w1`.
 #[test]
-#[ignore = "suspected defect, issue #3425: poll returns OutcomeUnknown when a BeginTurn retry loses its answer"]
 fn a_lost_begin_turn_answer_after_a_spent_retry_is_settled_by_the_poll() {
-    assert_eq!(kills_at_default_pages(4_000_067).escaped_unknown, 0);
-}
-
-/// The same seed as counted today: the escape is the run's one divergence.
-#[test]
-fn a_lost_begin_turn_answer_after_a_spent_retry_escapes_the_poll_today() {
     assert_eq!(
-        kills_at_default_pages(4_000_067),
+        kills_at_default_pages(12_000_370),
         KillCounts {
+            crashes: 1,
             fired: 1,
-            escaped_unknown: 1,
+            settled: 1,
             ..KillCounts::default()
         }
     );
@@ -730,7 +705,7 @@ const KILL_TOTALS: KillCounts = KillCounts {
     stale_owner: 0,
     false_negatives: 0,
     contended_sends: 0,
-    escaped_unknown: 0,
+    settled: 10,
 };
 
 /// The same at [`SMALL_PAGE_ENTRIES`]. Crashes and lost-answer rule firings
